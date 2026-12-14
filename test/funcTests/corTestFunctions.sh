@@ -366,7 +366,7 @@ if t:
 # assetChannels - each AssetChannel: its target, status (and why), direction, counters
 #
 assetChannels() {
-  curl -s "localhost:$AAS_PORT/ngsi-ld/v1/assetChannels" | python3 -c '
+  curl -s "localhost:$AAS_PORT/ngsi-ld/ex/v1/assetChannels" | python3 -c '
 import json, sys
 for c in sorted(json.load(sys.stdin), key=lambda c: c["channelTarget"]):
     print(c["channelTarget"], c.get("status"), c.get("statusReason", "-"), c.get("channelDirection", "in"),

@@ -42,7 +42,7 @@ by default, 0.1 s at the least), one channel at a time: a value that changed is 
 `{ "values": [ ... ] }`, its `sourceTime` (the attribute's `observedAt`) the time of the read; a change of
 the structure (an element added or removed, a submodel gone) hands the model over again - what the model
 no longer has is left alone in the broker. A server that does not answer, or has no such shell, makes the
-channel dormant, with why (`GET /ngsi-ld/v1/assetChannels`); read again, it is available.
+channel dormant, with why (`GET /ngsi-ld/ex/v1/assetChannels`); read again, it is available.
 
 **The payload check** (bridge ABI 13): a client's write to an attribute made from a leaf is refused when it
 does not fit the element - a string to an `xs:double`, 3000000000 to an `xs:int`: 400, nothing stored. On a

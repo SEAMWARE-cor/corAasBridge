@@ -37,6 +37,7 @@
 #   POST /test/remove   { "submodel", "idShort" }         one removed
 #   POST /test/revoke   {}                                every token given so far no longer valid
 #   POST /test/descriptor { "id", "descriptor" }          the registry's descriptor of shell id (null: none)
+#   POST /test/hold     { "seconds" }                     each invocation from now on answered that much later (0: at once)
 #
 # With --push basyx|faaast and --mqtt-port <p>, a change at the source (/test/set) is also published to the MQTT
 # broker on localhost:<p>, as that server publishes it - Eclipse BaSyx (its mqtt feature):
@@ -185,6 +186,7 @@ SUBMODELS = [
 
 lock  = threading.Lock()
 tokens = {}                                    # "tok-<n>": when it expires
+hold   = [0.0]                                 # seconds an invocation waits before it is answered (POST /test/hold)
 speed = [0.0]
 args  = None
 
@@ -517,6 +519,10 @@ class Handler(BaseHTTPRequestHandler):
           tokens[t] = 0
       return self.answer(200, {})
 
+    if p == ["test", "hold"]:
+      hold[0] = float(json.loads(raw)["seconds"])
+      return self.answer(200, {})
+
     if p == ["test", "descriptor"]:
       req = json.loads(raw)
       with lock:
@@ -555,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
       self.logLine(" ".join(["invoke %s.%s" % (sm["idShort"], urllib.parse.unquote(p[3]))] +
                             ["%s=%s" % (k, v) for k, v in inputs.items()]))
       result = operation(e["idShort"], inputs)
+    if hold[0] > 0:
+      time.sleep(hold[0])
     self.answer(200, result)
 
 

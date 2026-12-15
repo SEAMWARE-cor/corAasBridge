@@ -102,8 +102,13 @@ is the Operation. `POST /ngsi-ld/v1/entities/{id}/services/{name}` (or `POST /se
 
 A failed execution's ProblemDetails: status 502, title "The AAS operation failed", the detail why. Only
 Property variables are taken. An invocation on the configured server carries its Authorization header; one
-on another host does not. One invocation at a time, on a thread of its own; an invocation cannot be
+on another host does not. One invocation at a time per Bridge, on a thread of its own; an invocation cannot be
 cancelled.
+
+**Which Bridge runs it.** With more than one Bridge (below, *More Bridges*), an Operation is run by the Bridge whose
+`server.url` its URL is under: the same scheme, host and port, and the Bridge's base path a prefix of the URL's path
+(the longest one, should two base paths of one host fit). An Operation on no Bridge's server is run by the file's
+Bridge, without credentials; with no file's Bridge either it is refused (`503`, no bridge executes it).
 
 ## Inventory
 
@@ -147,7 +152,7 @@ The certificate must be issued to the url's host. The plugin's TLS is its own (O
 own): the broker's TLS settings are not touched.
 
 **The OAuth2 token** is fetched when the first request needs it and sent as `Authorization: Bearer <token>`.
-It is one token for the plugin, shared by its threads. It is fetched again a fifth of its life before it
+It is one token per Bridge, shared by its threads. It is fetched again a fifth of its life before it
 expires (at most 30 s before; no `expires_in`, only when refused), and when a request is answered 401 - that
 request is then sent once more, with the new token. No token to be had (the endpoint refuses, or does not
 answer): the AssetChannel is dormant, the reason says why. `caFile` and `insecure` hold for the token
@@ -204,6 +209,35 @@ The MQTT broker's own credentials and TLS - the AAS server's never go to it:
 A connection that fails says why, once - the broker's refusal (`not authorised`) or the TLS error (`certificate
 verify failed`, `certificate required`); it is tried again, the AssetChannels polled meanwhile.
 
+Without a `server` member the plugin's own Bridge has no link to a server: it carries nothing (an AssetChannel
+naming it is dormant, saying so), and the Bridges are those made over the API, below. `registry` or `push` without
+a `server` is refused.
+
+### More Bridges - over the broker's API
+
+The file's Bridge (alias `aas`) is one server. Another server is a Bridge made over the broker's API
+(`POST /ngsi-ld/ex/v1/bridges`, bridge ABI 17): its own poller, writer and invoker, its own AssetChannels, its own
+OAuth2 token and its own MQTT client. Its `bridgeOptions` is the file's `aas` member without `ngsild` - `server`,
+`registry` and `push`, with all of the above:
+
+```json
+{ "id": "urn:ngsi-ld:ContextBridge:plant2", "type": "ContextBridge", "plugin": "aas",
+  "bridgeOptions": { "server": { "url": "https://aas.plant2.acme.example/api/v3.0", "authorizationEnv": "AAS_PLANT2_AUTHORIZATION" },
+                     "push": { "url": "mqtt://mqtt.plant2.acme.example" } } }
+```
+
+- `server` is mandatory, and the only other members are `registry` and `push`. Options that cannot be used (no
+  `url`, an environment variable that is not set, a file TLS cannot read) are a 400 with the reason. A server that
+  is not up is not refused: its AssetChannels are dormant until it answers, as for the file's Bridge.
+- **One Bridge per `server.url`** (scheme, host - in any case - port and base path): an Operation is routed by it
+  (Operations, above). A second Bridge on the same server, the file's included, is a 400 naming the one that has it.
+- AssetChannels name it as their `bridgeId`; their Operations are registered with the server's own URL, as the
+  file's Bridge's are.
+- A `PATCH` of `bridgeOptions` makes the new link first (options that cannot be used, or a server another Bridge
+  has, leave the Bridge as it was), then closes the old one; the broker hands the Bridge's AssetChannels over
+  again. A write or an invocation queued on the old link is dropped. A `DELETE` closes the link.
+- The log lines name the Bridge: `aas 'plant2': ...`; the file's Bridge's stay `aas: ...`.
+
 ## Build and test
 
     make && make test          # libssl-dev; the tests run python3 and the openssl tool
@@ -233,6 +267,9 @@ with a certificate (`aas_oauth2`, `aas_mtls`). It is a registry too (`/registry/
 test gives), and many servers by base path (`/srv-<x>/...`); `--log-requests` logs each request's host and whether
 credentials came with it (`aas_registry`). With `--push basyx|faaast` it publishes a change at the source as
 that server does, to the mosquitto the test starts (`aas_push`; `mqttStart --tls --auth --client-ca`, `aas_push_auth`).
+
+`bridge_aas_crud` makes Bridges over the API, on the mock as two servers (`/srv-b`, `/srv-c`); the broker must
+have `COR_FEATURE_BRIDGE_CRUD`.
 
 The broker must have AssetChannels; write-back (`COR_FEATURE_CHANNEL_WRITE_BACK`) for `"both"`, and Service
 Execution for the Operations.

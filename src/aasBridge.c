@@ -24,7 +24,8 @@
 #include <stdint.h>                                   // int64_t
 #include <stdio.h>                                    // snprintf
 #include <stdlib.h>                                   // malloc, calloc, free
-#include <string.h>                                   // strcmp, strdup, strlen, strncmp
+#include <string.h>                                   // strcmp, strdup, strlen, strncmp, strcspn
+#include <strings.h>                                  // strcasecmp, strncasecmp
 #include <time.h>                                     // clock_gettime, gmtime_r
 #include <unistd.h>                                   // usleep
 
@@ -116,24 +117,34 @@ typedef struct Queue
 
 
 
-static AasTarget           target;
-static char*               authorization = NULL;     // for an Operation on target's server
-static AasTarget*          registryP     = NULL;     // where a shell is looked up; NULL: no registry
-static AasTls              tls           = { NULL, false, NULL, NULL };   // for an Operation's target - its strings strdup'd
-static const BridgeBroker* brokerP       = NULL;
-static volatile bool       stop          = false;
-static volatile bool       answered      = false;   // the server has answered, once: a write can go out
-static bool                valuesAsText  = false;   // the server takes ValueOnly numbers and booleans as strings only (writer thread)
-static bool                threads       = false;
-static pthread_t           pollThread;
-static pthread_t           writerThread;
-static pthread_t           invokerThread;
+// -----------------------------------------------------------------------------
+//
+// AasConn - a Bridge's: its server, its threads, its AssetChannels and the queues of its writes and invocations
+//
+struct AasConn
+{
+  char*                name;                          // the Bridge's alias - the upcalls' bridgeName ("aas": the file's)
+  char*                tag;                           // the log lines' "aas", "aas '<alias>'" for a Bridge made over the API
+  AasTarget            target;
+  AasTargets*          targetsP;                      // its targets (aasTargetOf) - not owned
+  char*                authorization;                 // for an Operation on target's server
+  AasTarget*           registryP;                     // where a shell is looked up; NULL: no registry
+  AasTls               tls;                           // for an Operation's target - its strings strdup'd
+  const BridgeBroker*  brokerP;
+  volatile bool        stop;
+  volatile bool        answered;                      // the server has answered, once: a write can go out
+  bool                 valuesAsText;                  // the server takes ValueOnly numbers and booleans as strings only (writer thread)
+  bool                 threads;
+  pthread_t            pollThread;
+  pthread_t            writerThread;
+  pthread_t            invokerThread;
 
-static pthread_mutex_t     mutex         = PTHREAD_MUTEX_INITIALIZER;
-static Endpoint**          endpointV     = NULL;
-static int                 endpoints     = 0;
-static Queue               writes        = { NULL, NULL, 0, PTHREAD_COND_INITIALIZER };
-static Queue               invocations   = { NULL, NULL, 0, PTHREAD_COND_INITIALIZER };
+  pthread_mutex_t      mutex;
+  Endpoint**           endpointV;
+  int                  endpoints;
+  Queue                writes;
+  Queue                invocations;
+};
 
 
 
@@ -188,11 +199,11 @@ static void sigpipeBlock(void)
 //
 // statusIn - whether a channel carries, and why not (ABI 12)
 //
-static void statusIn(const char* root, bool available, const char* why)
+static void statusIn(AasConn* cnP, const char* root, bool available, const char* why)
 {
 #if BRIDGE_ABI_VERSION >= 12
-  if ((brokerP != NULL) && (brokerP->abiVersion >= 12) && (brokerP->channelStatusIn != NULL))
-    brokerP->channelStatusIn("aas", root, (available == true) ? BridgeChannelAvailable : BridgeChannelDormant, why);
+  if ((cnP->brokerP != NULL) && (cnP->brokerP->abiVersion >= 12) && (cnP->brokerP->channelStatusIn != NULL))
+    cnP->brokerP->channelStatusIn(cnP->name, root, (available == true) ? BridgeChannelAvailable : BridgeChannelDormant, why);
 #else
   (void) root;
   (void) available;
@@ -206,12 +217,12 @@ static void statusIn(const char* root, bool available, const char* why)
 //
 // endpointFind - under the mutex
 //
-static Endpoint* endpointFind(const char* root)
+static Endpoint* endpointFind(AasConn* cnP, const char* root)
 {
-  for (int ix = 0; ix < endpoints; ix++)
+  for (int ix = 0; ix < cnP->endpoints; ix++)
   {
-    if (strcmp(endpointV[ix]->root, root) == 0)
-      return endpointV[ix];
+    if (strcmp(cnP->endpointV[ix]->root, root) == 0)
+      return cnP->endpointV[ix];
   }
 
   return NULL;
@@ -223,11 +234,11 @@ static Endpoint* endpointFind(const char* root)
 //
 // leafFind - the leaf of that id in the last model of an endpoint; under the mutex
 //
-static AasLeaf* leafFind(const char* id, Endpoint** epPP)
+static AasLeaf* leafFind(AasConn* cnP, const char* id, Endpoint** epPP)
 {
-  for (int ix = 0; ix < endpoints; ix++)
+  for (int ix = 0; ix < cnP->endpoints; ix++)
   {
-    Endpoint* epP = endpointV[ix];
+    Endpoint* epP = cnP->endpointV[ix];
 
     for (int lx = 0; lx < epP->leaves; lx++)
     {
@@ -276,7 +287,7 @@ static void endpointFree(Endpoint* epP)
 //
 // pollOne - one read of an endpoint's model: handed over as the model, or as the values that changed
 //
-static void pollOne(const char* root, unsigned int generation)
+static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
 {
   CorAlloc ka;
   char     kaBuf[32 * 1024];
@@ -285,15 +296,15 @@ static void pollOne(const char* root, unsigned int generation)
 
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 256 * 1024, NULL, "aas read");
 
-  int status = aasModelRead(&target, registryP, &ka, root, &read, why, sizeof(why));
+  int status = aasModelRead(&cnP->target, cnP->registryP, cnP->targetsP, &ka, root, &read, why, sizeof(why));
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  Endpoint* epP = endpointFind(root);
+  Endpoint* epP = endpointFind(cnP, root);
 
   if (epP == NULL)                                    // deleted while it was read
   {
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
     aasReadRelease(&read);
     corAllocBufferReset(&ka, false);
     return;
@@ -309,19 +320,19 @@ static void pollOne(const char* root, unsigned int generation)
     epP->lastStatus = status;
     epP->available  = false;
     snprintf(epP->lastWhy, sizeof(epP->lastWhy), "%s", why);
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
 
     if (news == true)
     {
-      COR_W("aas: '%s': %s - read again every %lld ms", root, why, (long long) pollMs);
-      statusIn(root, false, why);
+      COR_W("%s: '%s': %s - read again every %lld ms", cnP->tag, root, why, (long long) pollMs);
+      statusIn(cnP, root, false, why);
     }
 
     corAllocBufferReset(&ka, false);
     return;
   }
 
-  answered = true;
+  cnP->answered = true;
 
   bool    wasAvailable = epP->available;
   char*   sample       = NULL;
@@ -354,7 +365,7 @@ static void pollOne(const char* root, unsigned int generation)
     for (int ix = 0; ix < epP->leaves; ix++)
       epP->leafV[ix].valueP = NULL;
 
-    COR_V("aas: '%s': the model (%d leaves)", root, epP->leaves);
+    COR_V("%s: '%s': the model (%d leaves)", cnP->tag, root, epP->leaves);
   }
   else if (epP->generation == generation)
   {
@@ -393,21 +404,21 @@ static void pollOne(const char* root, unsigned int generation)
       sample = aasRender(sampleP);
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   if (wasAvailable == false)
   {
-    COR_I("aas: '%s' read from %s:%d", root, target.host, target.port);
-    statusIn(root, true, NULL);
+    COR_I("%s: '%s' read from %s:%d", cnP->tag, root, cnP->target.host, cnP->target.port);
+    statusIn(cnP, root, true, NULL);
   }
 
-  if ((sample != NULL) && (brokerP != NULL))
+  if ((sample != NULL) && (cnP->brokerP != NULL))
   {
-    int r = brokerP->sampleIn("aas", root, sample, timeNs);
+    int r = cnP->brokerP->sampleIn(cnP->name, root, sample, timeNs);
 
-    COR_V("aas: sample on '%s' (%d): %.300s", root, r, sample);
+    COR_V("%s: sample on '%s' (%d): %.300s", cnP->tag, root, r, sample);
     if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
-      COR_W("aas: the sample on '%s' was not taken (%d)", root, r);
+      COR_W("%s: the sample on '%s' was not taken (%d)", cnP->tag, root, r);
   }
 
   free(sample);
@@ -423,23 +434,23 @@ static void pollOne(const char* root, unsigned int generation)
 //
 static void* pollMain(void* arg)
 {
-  (void) arg;
+  AasConn* cnP = (AasConn*) arg;
   sigpipeBlock();
 
-  while (stop == false)
+  while (cnP->stop == false)
   {
     char*        root       = NULL;
     unsigned int generation = 0;
     int64_t      now        = nowMs();
 
-    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
 
     Endpoint* dueP = NULL;
 
-    for (int ix = 0; ix < endpoints; ix++)
+    for (int ix = 0; ix < cnP->endpoints; ix++)
     {
-      if ((endpointV[ix]->nextPoll <= now) && ((dueP == NULL) || (endpointV[ix]->nextPoll < dueP->nextPoll)))
-        dueP = endpointV[ix];
+      if ((cnP->endpointV[ix]->nextPoll <= now) && ((dueP == NULL) || (cnP->endpointV[ix]->nextPoll < dueP->nextPoll)))
+        dueP = cnP->endpointV[ix];
     }
 
     if (dueP != NULL)
@@ -448,7 +459,7 @@ static void* pollMain(void* arg)
       generation = dueP->generation;
     }
 
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
 
     if (root == NULL)
     {
@@ -456,7 +467,7 @@ static void* pollMain(void* arg)
       continue;
     }
 
-    pollOne(root, generation);
+    pollOne(cnP, root, generation);
     free(root);
   }
 
@@ -488,7 +499,7 @@ static void jobFree(Job* jP)
 //
 // jobAdd - to a queue; false: it is full. Under the mutex
 //
-static bool jobAdd(Queue* qP, Job* jP)
+static bool jobAdd(AasConn* cnP, Queue* qP, Job* jP)
 {
   if (qP->count >= QUEUE_MAX)
     return false;
@@ -511,16 +522,16 @@ static bool jobAdd(Queue* qP, Job* jP)
 //
 // jobNext - the next job of a queue, waiting for one; NULL: stopped
 //
-static Job* jobNext(Queue* qP)
+static Job* jobNext(AasConn* cnP, Queue* qP)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  while ((qP->head == NULL) && (stop == false))
-    pthread_cond_wait(&qP->cond, &mutex);
+  while ((qP->head == NULL) && (cnP->stop == false))
+    pthread_cond_wait(&qP->cond, &cnP->mutex);
 
   Job* jP = NULL;
 
-  if (stop == false)
+  if (cnP->stop == false)
   {
     jP       = qP->head;
     qP->head = jP->next;
@@ -529,7 +540,7 @@ static Job* jobNext(Queue* qP)
     qP->count--;
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   return jP;
 }
 
@@ -637,10 +648,10 @@ static int listWrite(Job* jP, char** answerP)
 // element - read, its items replaced (neither BaSyx, 501, nor FA³ST, 204 and the old items kept when their number
 // changes, writes a list by its $value)
 //
-static void leafWrite(Job* jP)
+static void leafWrite(AasConn* cnP, Job* jP)
 {
   char*       answer = NULL;
-  const char* body   = ((valuesAsText == true) && (jP->bodyText != NULL)) ? jP->bodyText : jP->body;
+  const char* body   = ((cnP->valuesAsText == true) && (jP->bodyText != NULL)) ? jP->bodyText : jP->body;
   const char* verb   = (jP->list == true) ? "PUT" : "PATCH";
   int         status = (jP->list == true) ? listWrite(jP, &answer) : aasRequest(jP->serverP, "PATCH", jP->path, body, &answer, TIMEOUT_MS);
   bool        ok     = (status >= 200) && (status <= 299);
@@ -659,9 +670,9 @@ static void leafWrite(Job* jP)
 
     if ((statusText >= 200) && (statusText <= 299))
     {
-      COR_W("aas: PATCH %s %s: %d, %s: %d - the server takes numbers and booleans as strings only (IDTA-01001's ValueOnly has them "
-            "as JSON numbers and booleans): sent as strings from now on", jP->path, jP->body, status, jP->bodyText, statusText);
-      valuesAsText = true;
+      COR_W("%s: PATCH %s %s: %d, %s: %d - the server takes numbers and booleans as strings only (IDTA-01001's ValueOnly has them "
+            "as JSON numbers and booleans): sent as strings from now on", cnP->tag, jP->path, jP->body, status, jP->bodyText, statusText);
+      cnP->valuesAsText = true;
       ok           = true;
       status       = statusText;
       body         = jP->bodyText;
@@ -671,18 +682,18 @@ static void leafWrite(Job* jP)
   }
 
   if (ok == true)
-    COR_V("aas: %s %s %s: %d", verb, jP->path, body, status);
+    COR_V("%s: %s %s %s: %d", cnP->tag, verb, jP->path, body, status);
   else if (status == 0)
-    COR_W("aas: %s %s %s: %s - the element is read back", verb, jP->path, body, aasHttpError());
+    COR_W("%s: %s %s %s: %s - the element is read back", cnP->tag, verb, jP->path, body, aasHttpError());
   else
-    COR_W("aas: %s %s %s: %d %.300s - the element is read back", verb, jP->path, body, status, (answer != NULL) ? answer : "");
+    COR_W("%s: %s %s %s: %d %.300s - the element is read back", cnP->tag, verb, jP->path, body, status, (answer != NULL) ? answer : "");
 
   free(answer);
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
   Endpoint* epP   = NULL;
-  AasLeaf*  leafP = leafFind(jP->leafId, &epP);
+  AasLeaf*  leafP = leafFind(cnP, jP->leafId, &epP);
 
   if (leafP != NULL)
   {
@@ -702,7 +713,7 @@ static void leafWrite(Job* jP)
     epP->generation++;
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 }
 
 
@@ -713,14 +724,14 @@ static void leafWrite(Job* jP)
 //
 static void* writerMain(void* arg)
 {
-  (void) arg;
+  AasConn* cnP = (AasConn*) arg;
   sigpipeBlock();
 
   Job* jP;
 
-  while ((jP = jobNext(&writes)) != NULL)
+  while ((jP = jobNext(cnP, &cnP->writes)) != NULL)
   {
-    leafWrite(jP);
+    leafWrite(cnP, jP);
     jobFree(jP);
   }
 
@@ -733,16 +744,16 @@ static void* writerMain(void* arg)
 //
 // serviceEnd - an invocation's outcome to the broker: output (JSON) or why it failed
 //
-static void serviceEnd(const char* executionId, const char* output, const char* why)
+static void serviceEnd(AasConn* cnP, const char* executionId, const char* output, const char* why)
 {
 #if BRIDGE_ABI_VERSION >= 11
-  if ((brokerP == NULL) || (brokerP->abiVersion < 11) || (brokerP->serviceUpdateIn == NULL))
+  if ((cnP->brokerP == NULL) || (cnP->brokerP->abiVersion < 11) || (cnP->brokerP->serviceUpdateIn == NULL))
     return;
 
   int r;
 
   if (why == NULL)
-    r = brokerP->serviceUpdateIn("aas", executionId, "completed", NULL, output, NULL);
+    r = cnP->brokerP->serviceUpdateIn(cnP->name, executionId, "completed", NULL, output, NULL);
   else
   {
     CorAlloc ka;
@@ -759,13 +770,13 @@ static void serviceEnd(const char* executionId, const char* output, const char* 
 
     char* pd = aasRender(pdP);
 
-    r = brokerP->serviceUpdateIn("aas", executionId, "failed", NULL, NULL, pd);
+    r = cnP->brokerP->serviceUpdateIn(cnP->name, executionId, "failed", NULL, NULL, pd);
     free(pd);
     corAllocBufferReset(&ka, false);
   }
 
   if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
-    COR_W("aas: the broker did not take the end of execution '%s' (%d)", executionId, r);
+    COR_W("%s: the broker did not take the end of execution '%s' (%d)", cnP->tag, executionId, r);
 #else
   (void) executionId;
   (void) output;
@@ -897,7 +908,7 @@ static void outputAdd(CorAlloc* kaP, CorNode* outputP, CorNode* argsP)
 //
 // invoke - an Operation: its variables read, the input made its arguments, POST .../invoke
 //
-static void invoke(Job* jP)
+static void invoke(AasConn* cnP, Job* jP)
 {
   CorAlloc ka;
   char     kaBuf[16 * 1024];
@@ -965,7 +976,7 @@ static void invoke(Job* jP)
     char* request = aasRender(requestP);
 
     status = aasRequest(&jP->target, "POST", "/invoke", request, &body, INVOKE_MS);
-    COR_V("aas: POST %s/invoke %s: %d", jP->target.basePath, request, status);
+    COR_V("%s: POST %s/invoke %s: %d", cnP->tag, jP->target.basePath, request, status);
     free(request);
 
     CorNode* resultP = ((status == 200) && (body != NULL)) ? aasParse(&ka, body) : NULL;
@@ -1010,9 +1021,9 @@ static void invoke(Job* jP)
     snprintf(why, sizeof(why), "out of memory");
 
   if (why[0] != 0)
-    COR_W("aas: execution '%s' of %s:%d%s failed - %s", jP->executionId, jP->target.host, jP->target.port, jP->target.basePath, why);
+    COR_W("%s: execution '%s' of %s:%d%s failed - %s", cnP->tag, jP->executionId, jP->target.host, jP->target.port, jP->target.basePath, why);
 
-  serviceEnd(jP->executionId, output, (why[0] != 0) ? why : NULL);
+  serviceEnd(cnP, jP->executionId, output, (why[0] != 0) ? why : NULL);
 
   free(output);
   corAllocBufferReset(&ka, false);
@@ -1026,14 +1037,14 @@ static void invoke(Job* jP)
 //
 static void* invokerMain(void* arg)
 {
-  (void) arg;
+  AasConn* cnP = (AasConn*) arg;
   sigpipeBlock();
 
   Job* jP;
 
-  while ((jP = jobNext(&invocations)) != NULL)
+  while ((jP = jobNext(cnP, &cnP->invocations)) != NULL)
   {
-    invoke(jP);
+    invoke(cnP, jP);
     jobFree(jP);
   }
 
@@ -1066,15 +1077,15 @@ static void queueDrain(Queue* qP)
 //
 // aasSubmodelChanged -
 //
-int aasSubmodelChanged(const char* id)
+int aasSubmodelChanged(AasConn* cnP, const char* id)
 {
   int n = 0;
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  for (int ix = 0; ix < endpoints; ix++)
+  for (int ix = 0; ix < cnP->endpoints; ix++)
   {
-    Endpoint* epP = endpointV[ix];
+    Endpoint* epP = cnP->endpointV[ix];
 
     for (int lx = 0; lx < epP->leaves; lx++)
     {
@@ -1087,8 +1098,57 @@ int aasSubmodelChanged(const char* id)
     }
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   return n;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// connFree - what aasBridgeOpen got; the threads not running
+//
+static void connFree(AasConn* cnP)
+{
+  queueDrain(&cnP->writes);
+  queueDrain(&cnP->invocations);
+
+  for (int ix = 0; ix < cnP->endpoints; ix++)
+    endpointFree(cnP->endpointV[ix]);
+
+  free(cnP->endpointV);
+
+  if (cnP->authorization  != NULL) free(cnP->authorization);
+  if (cnP->tls.caFile     != NULL) free((char*) cnP->tls.caFile);
+  if (cnP->tls.clientCert != NULL) free((char*) cnP->tls.clientCert);
+  if (cnP->tls.clientKey  != NULL) free((char*) cnP->tls.clientKey);
+  if (cnP->name           != NULL) free(cnP->name);
+  if (cnP->tag            != NULL) free(cnP->tag);
+
+  aasTargetRelease(&cnP->target);
+  pthread_mutex_destroy(&cnP->mutex);
+  pthread_cond_destroy(&cnP->writes.cond);
+  pthread_cond_destroy(&cnP->invocations.cond);
+  free(cnP);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// threadsStop - the threads told to stop, and those started (the first n of poll, writer, invoker) joined
+//
+static void threadsStop(AasConn* cnP, int started)
+{
+  pthread_mutex_lock(&cnP->mutex);
+  cnP->stop = true;
+  pthread_cond_signal(&cnP->writes.cond);
+  pthread_cond_signal(&cnP->invocations.cond);
+  pthread_mutex_unlock(&cnP->mutex);
+
+  if (started >= 3) pthread_join(cnP->pollThread, NULL);      // after the read in hand: 10 s per request at the most
+  if (started >= 1) pthread_join(cnP->writerThread, NULL);
+  if (started >= 2) pthread_join(cnP->invokerThread, NULL);   // after the invocation in hand
 }
 
 
@@ -1097,46 +1157,57 @@ int aasSubmodelChanged(const char* id)
 //
 // aasBridgeOpen -
 //
-int aasBridgeOpen(const AasTarget* targetP, AasTarget* _registryP, const char* _authorization, const AasTls* tlsP, const BridgeBroker* _brokerP)
+AasConn* aasBridgeOpen(const char* name, const char* tag, AasTarget* targetP, AasTargets* targetsP, AasTarget* registryP, const char* authorization, const AasTls* tlsP, const BridgeBroker* brokerP)
 {
-  target          = *targetP;
-  registryP       = _registryP;
-  authorization   = (_authorization != NULL) ? strdup(_authorization) : NULL;
-  tls.caFile      = (tlsP->caFile     != NULL) ? strdup(tlsP->caFile)     : NULL;
-  tls.insecure    = tlsP->insecure;
-  tls.clientCert  = (tlsP->clientCert != NULL) ? strdup(tlsP->clientCert) : NULL;
-  tls.clientKey   = (tlsP->clientKey  != NULL) ? strdup(tlsP->clientKey)  : NULL;
-  brokerP       = _brokerP;
-  stop          = false;
-  valuesAsText  = false;
+  AasConn* cnP = calloc(1, sizeof(AasConn));
 
-  if (pthread_create(&writerThread, NULL, writerMain, NULL) != 0)
-    return BRIDGE_ERR;
-
-  if (pthread_create(&invokerThread, NULL, invokerMain, NULL) != 0)
+  if (cnP == NULL)
   {
-    pthread_mutex_lock(&mutex);
-    stop = true;
-    pthread_cond_signal(&writes.cond);
-    pthread_mutex_unlock(&mutex);
-    pthread_join(writerThread, NULL);
-    return BRIDGE_ERR;
+    aasTargetRelease(targetP);
+    return NULL;
   }
 
-  if (pthread_create(&pollThread, NULL, pollMain, NULL) != 0)
+  cnP->target          = *targetP;
+  cnP->targetsP        = targetsP;
+  cnP->registryP       = registryP;
+  cnP->brokerP         = brokerP;
+  cnP->name            = strdup(name);
+  cnP->tag             = strdup(tag);
+  cnP->authorization   = (authorization   != NULL) ? strdup(authorization)   : NULL;
+  cnP->tls.caFile      = (tlsP->caFile     != NULL) ? strdup(tlsP->caFile)     : NULL;
+  cnP->tls.insecure    = tlsP->insecure;
+  cnP->tls.clientCert  = (tlsP->clientCert != NULL) ? strdup(tlsP->clientCert) : NULL;
+  cnP->tls.clientKey   = (tlsP->clientKey  != NULL) ? strdup(tlsP->clientKey)  : NULL;
+
+  pthread_mutex_init(&cnP->mutex, NULL);
+  pthread_cond_init(&cnP->writes.cond, NULL);
+  pthread_cond_init(&cnP->invocations.cond, NULL);
+
+  int started = 0;
+
+  if ((cnP->name != NULL) && (cnP->tag != NULL))
   {
-    pthread_mutex_lock(&mutex);
-    stop = true;
-    pthread_cond_signal(&writes.cond);
-    pthread_cond_signal(&invocations.cond);
-    pthread_mutex_unlock(&mutex);
-    pthread_join(writerThread, NULL);
-    pthread_join(invokerThread, NULL);
-    return BRIDGE_ERR;
+    if (pthread_create(&cnP->writerThread, NULL, writerMain, cnP) == 0)
+    {
+      started = 1;
+      if (pthread_create(&cnP->invokerThread, NULL, invokerMain, cnP) == 0)
+      {
+        started = 2;
+        if (pthread_create(&cnP->pollThread, NULL, pollMain, cnP) == 0)
+          started = 3;
+      }
+    }
   }
 
-  threads = true;
-  return BRIDGE_OK;
+  if (started < 3)
+  {
+    threadsStop(cnP, started);
+    connFree(cnP);
+    return NULL;
+  }
+
+  cnP->threads = true;
+  return cnP;
 }
 
 
@@ -1145,40 +1216,22 @@ int aasBridgeOpen(const AasTarget* targetP, AasTarget* _registryP, const char* _
 //
 // aasBridgeClose -
 //
-void aasBridgeClose(void)
+void aasBridgeClose(AasConn* cnP, const char* why)
 {
-  if (threads == true)
-  {
-    pthread_mutex_lock(&mutex);
-    stop = true;
-    pthread_cond_signal(&writes.cond);
-    pthread_cond_signal(&invocations.cond);
-    pthread_mutex_unlock(&mutex);
+  if (cnP == NULL)
+    return;
 
-    pthread_join(pollThread, NULL);                   // after the read in hand: 10 s per request at the most
-    pthread_join(writerThread, NULL);
-    pthread_join(invokerThread, NULL);                // after the invocation in hand
-    threads = false;
-  }
+  if (cnP->threads == true)
+    threadsStop(cnP, 3);
 
-  queueDrain(&writes);
-  queueDrain(&invocations);
+  //
+  // The invocations no thread will run: each one's execution ended, failed - but at the plugin's close (no why), the
+  // broker on its way out
+  //
+  for (Job* jP = cnP->invocations.head; (jP != NULL) && (why != NULL); jP = jP->next)
+    serviceEnd(cnP, jP->executionId, NULL, why);
 
-  for (int ix = 0; ix < endpoints; ix++)
-    endpointFree(endpointV[ix]);
-
-  free(endpointV);
-  endpointV = NULL;
-  endpoints = 0;
-
-  if (authorization  != NULL) free(authorization);
-  if (tls.caFile     != NULL) free((char*) tls.caFile);
-  if (tls.clientCert != NULL) free((char*) tls.clientCert);
-  if (tls.clientKey  != NULL) free((char*) tls.clientKey);
-  authorization = NULL;
-  memset(&tls, 0, sizeof(tls));
-
-  aasTargetRelease(&target);
+  connFree(cnP);
 }
 
 
@@ -1187,14 +1240,14 @@ void aasBridgeClose(void)
 //
 // aasEndpointAdd -
 //
-int aasEndpointAdd(const char* root, BridgeDirection direction, int64_t pollMs)
+int aasEndpointAdd(AasConn* cnP, const char* root, BridgeDirection direction, int64_t pollMs)
 {
   if (root[0] == 0)
     return BRIDGE_BAD_INPUT;
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  Endpoint* epP = endpointFind(root);
+  Endpoint* epP = endpointFind(cnP, root);
   int       r   = BRIDGE_OK;
 
   if (epP != NULL)
@@ -1204,12 +1257,12 @@ int aasEndpointAdd(const char* root, BridgeDirection direction, int64_t pollMs)
   }
   else
   {
-    Endpoint** v = realloc(endpointV, (endpoints + 1) * sizeof(Endpoint*));
+    Endpoint** v = realloc(cnP->endpointV, (cnP->endpoints + 1) * sizeof(Endpoint*));
 
     epP = calloc(1, sizeof(Endpoint));
 
     if (v != NULL)
-      endpointV = v;
+      cnP->endpointV = v;
 
     if ((v == NULL) || (epP == NULL) || ((epP->root = strdup(root)) == NULL))
     {
@@ -1222,11 +1275,11 @@ int aasEndpointAdd(const char* root, BridgeDirection direction, int64_t pollMs)
       epP->pollMs     = pollMs;
       epP->nextPoll   = 0;                            // read at once
       epP->lastStatus = -1;
-      endpointV[endpoints++] = epP;
+      cnP->endpointV[cnP->endpoints++] = epP;
     }
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   return r;
 }
 
@@ -1236,24 +1289,24 @@ int aasEndpointAdd(const char* root, BridgeDirection direction, int64_t pollMs)
 //
 // aasEndpointDel -
 //
-int aasEndpointDel(const char* root)
+int aasEndpointDel(AasConn* cnP, const char* root)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
   bool found = false;
 
-  for (int ix = 0; ix < endpoints; ix++)
+  for (int ix = 0; ix < cnP->endpoints; ix++)
   {
-    if (strcmp(endpointV[ix]->root, root) == 0)
+    if (strcmp(cnP->endpointV[ix]->root, root) == 0)
     {
-      endpointFree(endpointV[ix]);
-      endpointV[ix] = endpointV[--endpoints];
+      endpointFree(cnP->endpointV[ix]);
+      cnP->endpointV[ix] = cnP->endpointV[--cnP->endpoints];
       found         = true;
       break;
     }
   }
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
   return (found == true) ? BRIDGE_OK : BRIDGE_NOT_FOUND;
 }
 
@@ -1263,17 +1316,17 @@ int aasEndpointDel(const char* root)
 //
 // aasPayloadCheck -
 //
-int aasPayloadCheck(const char* endpoint, const char* attribute, const char* json, char* reasonBuf, int reasonBufLen)
+int aasPayloadCheck(AasConn* cnP, const char* endpoint, const char* attribute, const char* json, char* reasonBuf, int reasonBufLen)
 {
   (void) attribute;
 
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
-  AasLeaf*    leafP     = leafFind(endpoint, NULL);
+  AasLeaf*    leafP     = leafFind(cnP, endpoint, NULL);
   AasLeafKind kind      = (leafP != NULL) ? leafP->kind : AasLeafReadOnly;
   char*       valueType = ((leafP != NULL) && (leafP->valueType != NULL)) ? strdup(leafP->valueType) : NULL;
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   if (kind == AasLeafReadOnly)                        // no leaf (a container's attribute, a Relationship), or not one that is written
   {
@@ -1304,12 +1357,12 @@ int aasPayloadCheck(const char* endpoint, const char* attribute, const char* jso
 //
 // aasPublish -
 //
-int aasPublish(const char* nodeId, const char* json)
+int aasPublish(AasConn* cnP, const char* nodeId, const char* json)
 {
-  pthread_mutex_lock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
 
   Endpoint*   epP        = NULL;
-  AasLeaf*    leafP      = leafFind(nodeId, &epP);
+  AasLeaf*    leafP      = leafFind(cnP, nodeId, &epP);
   bool        both       = (leafP != NULL) && (epP->direction == BridgeDirectionBoth);
   AasLeafKind kind       = (leafP != NULL) ? leafP->kind : AasLeafReadOnly;
   char*       valueType  = ((both == true) && (leafP->valueType != NULL)) ? strdup(leafP->valueType) : NULL;
@@ -1317,7 +1370,7 @@ int aasPublish(const char* nodeId, const char* json)
   char*       path       = ((both == true) && (leafP->path != NULL)) ? strdup(leafP->path) : NULL;
   AasTarget*  serverP    = (leafP != NULL) ? leafP->serverP : NULL;
 
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_unlock(&cnP->mutex);
 
   int r = BRIDGE_OK;
 
@@ -1325,12 +1378,12 @@ int aasPublish(const char* nodeId, const char* json)
     r = BRIDGE_NOT_FOUND;
   else if ((kind == AasLeafReadOnly) || (submodelId == NULL) || (path == NULL))
   {
-    COR_W("aas: a write to '%s' refused - the element is not written back (a File, a Blob, the shell's assetInformation)", nodeId);
+    COR_W("%s: a write to '%s' refused - the element is not written back (a File, a Blob, the shell's assetInformation)", cnP->tag, nodeId);
     r = BRIDGE_UNSUPPORTED;
   }
-  else if (answered == false)
+  else if (cnP->answered == false)
   {
-    COR_W("aas: a write to '%s' refused - the server has not answered yet", nodeId);
+    COR_W("%s: a write to '%s' refused - the server has not answered yet", cnP->tag, nodeId);
     r = BRIDGE_ERR;
   }
 
@@ -1348,7 +1401,7 @@ int aasPublish(const char* nodeId, const char* json)
 
     if (bad != NULL)
     {
-      COR_W("aas: a write to '%s' refused - %s: %s", nodeId, bad, json);
+      COR_W("%s: a write to '%s' refused - %s: %s", cnP->tag, nodeId, bad, json);
       r = BRIDGE_BAD_INPUT;
     }
     else if ((jP = calloc(1, sizeof(Job))) != NULL)
@@ -1364,7 +1417,7 @@ int aasPublish(const char* nodeId, const char* json)
       jP->echo   = aasValueAsRead(&ka, kind, valueType, valueP);
 
       jP->list    = (kind == AasLeafList);
-      jP->serverP = (serverP != NULL) ? serverP : &target;
+      jP->serverP = (serverP != NULL) ? serverP : &cnP->target;
 
       if (jP->path != NULL)
         snprintf(jP->path, len, "/submodels/%s/submodel-elements/%s%s", b64, pathEnc, (jP->list == true) ? "" : "/$value");
@@ -1381,18 +1434,18 @@ int aasPublish(const char* nodeId, const char* json)
 
   if ((r == BRIDGE_OK) && (jP != NULL))
   {
-    pthread_mutex_lock(&mutex);
+    pthread_mutex_lock(&cnP->mutex);
 
-    bool queued = jobAdd(&writes, jP);
+    bool queued = jobAdd(cnP, &cnP->writes, jP);
 
-    if ((queued == true) && (leafFind(nodeId, &epP) != NULL))
+    if ((queued == true) && (leafFind(cnP, nodeId, &epP) != NULL))
       epP->generation++;                              // a read across the write compares no values
 
-    pthread_mutex_unlock(&mutex);
+    pthread_mutex_unlock(&cnP->mutex);
 
     if (queued == false)
     {
-      COR_E("aas: a write to '%s' refused - the queue is full (%d)", nodeId, QUEUE_MAX);
+      COR_E("%s: a write to '%s' refused - the queue is full (%d)", cnP->tag, nodeId, QUEUE_MAX);
       r = BRIDGE_ERR;
     }
     else
@@ -1416,7 +1469,7 @@ int aasPublish(const char* nodeId, const char* json)
 //
 // aasServiceExecute -
 //
-int aasServiceExecute(const char* url, const char* executionId, const char* inputJson)
+int aasServiceExecute(AasConn* cnP, const char* url, const char* executionId, const char* inputJson)
 {
   if ((strncmp(url, "aas+http://", 11) != 0) && (strncmp(url, "aas+https://", 12) != 0))
     return BRIDGE_NOT_FOUND;
@@ -1425,7 +1478,7 @@ int aasServiceExecute(const char* url, const char* executionId, const char* inpu
 
   if (strstr(httpUrl, "/submodel-elements/") == NULL)
   {
-    COR_W("aas: '%s' is no Operation - aas+http[s]://<server>/submodels/<id>/submodel-elements/<idShortPath>", url);
+    COR_W("%s: '%s' is no Operation - aas+http[s]://<server>/submodels/<id>/submodel-elements/<idShortPath>", cnP->tag, url);
     return BRIDGE_NOT_FOUND;
   }
 
@@ -1438,26 +1491,26 @@ int aasServiceExecute(const char* url, const char* executionId, const char* inpu
   // Its own target, the base path the Operation's path. The server's credentials - the Authorization, the
   // OAuth2 token, the plugin's certificate - only to the server's host
   //
-  AasTls      other = { tls.caFile, tls.insecure, NULL, NULL };
+  AasTls      other = { cnP->tls.caFile, cnP->tls.insecure, NULL, NULL };
   const char* why   = aasTargetInit(&jP->target, httpUrl, NULL, &other);
-  bool        own   = (why == NULL) && (strcmp(jP->target.host, target.host) == 0) && (jP->target.port == target.port) && (jP->target.tls == target.tls);
+  bool        own   = (why == NULL) && (strcmp(jP->target.host, cnP->target.host) == 0) && (jP->target.port == cnP->target.port) && (jP->target.tls == cnP->target.tls);
 
-  if ((own == true) && (tls.clientCert != NULL))
+  if ((own == true) && (cnP->tls.clientCert != NULL))
   {
     aasTargetRelease(&jP->target);
-    why = aasTargetInit(&jP->target, httpUrl, NULL, &tls);
+    why = aasTargetInit(&jP->target, httpUrl, NULL, &cnP->tls);
   }
 
   if ((own == true) && (why == NULL))
   {
-    if (authorization != NULL)
-      snprintf(jP->target.authorization, sizeof(jP->target.authorization), "%s", authorization);
-    jP->target.oauth2 = target.oauth2;
+    if (cnP->authorization != NULL)
+      snprintf(jP->target.authorization, sizeof(jP->target.authorization), "%s", cnP->authorization);
+    jP->target.oauthP = cnP->target.oauthP;
   }
 
   if (why != NULL)
   {
-    COR_W("aas: '%s': %s", url, why);
+    COR_W("%s: '%s': %s", cnP->tag, url, why);
     jobFree(jP);
     return BRIDGE_NOT_FOUND;
   }
@@ -1471,13 +1524,13 @@ int aasServiceExecute(const char* url, const char* executionId, const char* inpu
     return BRIDGE_ERR;
   }
 
-  pthread_mutex_lock(&mutex);
-  bool queued = jobAdd(&invocations, jP);
-  pthread_mutex_unlock(&mutex);
+  pthread_mutex_lock(&cnP->mutex);
+  bool queued = jobAdd(cnP, &cnP->invocations, jP);
+  pthread_mutex_unlock(&cnP->mutex);
 
   if (queued == false)
   {
-    COR_E("aas: execution '%s' refused - the queue is full (%d)", executionId, QUEUE_MAX);
+    COR_E("%s: execution '%s' refused - the queue is full (%d)", cnP->tag, executionId, QUEUE_MAX);
     jobFree(jP);
     return BRIDGE_ERR;
   }
@@ -1489,10 +1542,71 @@ int aasServiceExecute(const char* url, const char* executionId, const char* inpu
 
 // -----------------------------------------------------------------------------
 //
+// aasServes -
+//
+int aasServes(AasConn* cnP, const char* httpUrl)
+{
+  AasTarget*  tP   = &cnP->target;
+  const char* rest = NULL;
+
+  if (strncmp(httpUrl, "https://", 8) == 0)
+    rest = (tP->tls == true) ? &httpUrl[8] : NULL;
+  else if (strncmp(httpUrl, "http://", 7) == 0)
+    rest = (tP->tls == false) ? &httpUrl[7] : NULL;
+
+  if (rest == NULL)
+    return -1;
+
+  size_t hostLen = strcspn(rest, ":/");
+
+  if ((hostLen != strlen(tP->host)) || (strncasecmp(rest, tP->host, hostLen) != 0))
+    return -1;
+
+  rest = &rest[hostLen];
+
+  long port = (tP->tls == true) ? 443 : 80;
+
+  if (*rest == ':')
+  {
+    char* end = NULL;
+
+    port = strtol(&rest[1], &end, 10);
+    rest = end;
+  }
+
+  if (port != tP->port)
+    return -1;
+
+  int baseLen = strlen(tP->basePath);
+
+  if ((strncmp(rest, tP->basePath, baseLen) != 0) || ((rest[baseLen] != '/') && (rest[baseLen] != 0)))
+    return -1;
+
+  return baseLen;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasSameServer -
+//
+bool aasSameServer(AasConn* aP, AasConn* bP)
+{
+  AasTarget* tP = &aP->target;
+  AasTarget* uP = &bP->target;
+
+  return (tP->tls == uP->tls) && (tP->port == uP->port) && (strcasecmp(tP->host, uP->host) == 0) && (strcmp(tP->basePath, uP->basePath) == 0);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // listRead - GET /shells or /submodels: the "result" array of a page (the API pages them, cursor in
 // paging_metadata) - the pages followed, up to 100. NULL: why in errBuf
 //
-static CorNode* listRead(CorAlloc* kaP, const char* path, int timeoutMs, char* errBuf, int errBufLen)
+static CorNode* listRead(AasConn* cnP, CorAlloc* kaP, const char* path, int timeoutMs, char* errBuf, int errBufLen)
 {
   CorNode* allP   = corTreeArray(kaP, NULL);
   char*    cursor = NULL;
@@ -1507,7 +1621,7 @@ static CorNode* listRead(CorAlloc* kaP, const char* path, int timeoutMs, char* e
     else
       snprintf(url, sizeof(url), "%s", path);
 
-    int      status = aasRequest(&target, "GET", url, NULL, &body, timeoutMs);
+    int      status = aasRequest(&cnP->target, "GET", url, NULL, &body, timeoutMs);
     CorNode* rootP  = ((status == 200) && (body != NULL)) ? aasParse(kaP, body) : NULL;
 
     free(body);
@@ -1614,7 +1728,7 @@ static CorNode* inventoryItem(CorAlloc* kaP, CorNode* itemP, bool shell)
 //
 // aasInventory -
 //
-int aasInventory(const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen)
+int aasInventory(AasConn* cnP, const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen)
 {
   (void) depth;                                       // a model is read whole: a shell is not that deep
 
@@ -1628,7 +1742,7 @@ int aasInventory(const char* from, int depth, int timeoutMs, char** jsonP, char*
   if (from != NULL)
   {
     AasRead read;
-    int     status = aasModelRead(&target, registryP, &ka, from, &read, errBuf, errBufLen);
+    int     status = aasModelRead(&cnP->target, cnP->registryP, cnP->targetsP, &ka, from, &read, errBuf, errBufLen);
 
     if (status == 200)
     {
@@ -1640,8 +1754,8 @@ int aasInventory(const char* from, int depth, int timeoutMs, char** jsonP, char*
   }
   else
   {
-    CorNode* shellsP    = listRead(&ka, "/shells", timeoutMs, errBuf, errBufLen);
-    CorNode* submodelsP = (shellsP != NULL) ? listRead(&ka, "/submodels", timeoutMs, errBuf, errBufLen) : NULL;
+    CorNode* shellsP    = listRead(cnP, &ka, "/shells", timeoutMs, errBuf, errBufLen);
+    CorNode* submodelsP = (shellsP != NULL) ? listRead(cnP, &ka, "/submodels", timeoutMs, errBuf, errBufLen) : NULL;
 
     if (submodelsP == NULL)
       r = BRIDGE_ERR;

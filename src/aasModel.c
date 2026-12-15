@@ -60,6 +60,7 @@ typedef struct Walk
   const char*  submodelB64;                           // its id, base64url
   CorNode*     relsP;                                 // the RelationshipElements read: { type, first, target }
   CorNode*     smDescriptorsP;                        // the shell descriptor's submodelDescriptors (a registry's); NULL: none
+  AasTargets*  targetsP;                              // the Bridge's targets: where a descriptor's href is reached
 } Walk;
 
 
@@ -1408,7 +1409,7 @@ static const char* descriptorHref(CorNode* descriptorsP, const char* id, const c
 // (".../shells/<id>", what Eclipse BaSyx registers) split before kind ("/shells/", "/submodels/"); else the href
 // is the server's base URL and the path kind and b64. NULL: why in whyBuf
 //
-static AasTarget* hrefTarget(const char* href, const char* kind, const char* b64, char* pathBuf, int pathLen, char* whyBuf, int whyLen)
+static AasTarget* hrefTarget(AasTargets* targetsP, const char* href, const char* kind, const char* b64, char* pathBuf, int pathLen, char* whyBuf, int whyLen)
 {
   const char* at = NULL;
 
@@ -1436,7 +1437,7 @@ static AasTarget* hrefTarget(const char* href, const char* kind, const char* b64
     snprintf(pathBuf, pathLen, "%s%s", kind, b64);
 
   char        why[512];
-  AasTarget*  tP = aasTargetOf(base, why, sizeof(why));
+  AasTarget*  tP = aasTargetOf(targetsP, base, why, sizeof(why));
 
   if (tP == NULL)
     snprintf(whyBuf, whyLen, "the registry's href: %.400s", why);
@@ -1536,7 +1537,7 @@ static int shellNode(Walk* wP, CorNode* shellP, CorNode** nodePP, char* whyBuf, 
 
     if (href != NULL)
     {
-      wP->tP = hrefTarget(href, "/submodels/", b64, path, sizeof(path), whyBuf, whyLen);
+      wP->tP = hrefTarget(wP->targetsP, href, "/submodels/", b64, path, sizeof(path), whyBuf, whyLen);
 
       if (wP->tP == NULL)
       {
@@ -1674,9 +1675,9 @@ static void skeletonOf(Skeleton* sP, CorNode* nodeP)
 //
 // aasModelRead -
 //
-int aasModelRead(AasTarget* tP, AasTarget* registryP, CorAlloc* kaP, const char* rootId, AasRead* rP, char* whyBuf, int whyLen)
+int aasModelRead(AasTarget* tP, AasTarget* registryP, AasTargets* targetsP, CorAlloc* kaP, const char* rootId, AasRead* rP, char* whyBuf, int whyLen)
 {
-  Walk  walk = { tP, kaP, rP, 0, false, NULL, NULL, NULL, NULL };
+  Walk  walk = { tP, kaP, rP, 0, false, NULL, NULL, NULL, NULL, targetsP };
   char* b64  = aasBase64Url(rootId);
   char  path[4096];
 
@@ -1719,7 +1720,7 @@ int aasModelRead(AasTarget* tP, AasTarget* registryP, CorAlloc* kaP, const char*
         snprintf(whyBuf, whyLen, "the registry's descriptor of '%.200s' has no endpoint", rootId);
         status = 502;
       }
-      else if ((walk.tP = hrefTarget(href, "/shells/", b64, path, sizeof(path), whyBuf, whyLen)) == NULL)
+      else if ((walk.tP = hrefTarget(walk.targetsP, href, "/shells/", b64, path, sizeof(path), whyBuf, whyLen)) == NULL)
         status = 502;
     }
     else if (status != 404)

@@ -1,0 +1,344 @@
+#
+# FILE            bridge_aas_crud.test
+#
+# Copyright 2026 Seamware
+# SPDX-License-Identifier: Apache-2.0
+#
+# Bridges made over the broker's API (POST /ngsi-ld/ex/v1/bridges, bridge ABI 17): each its own link to the AAS
+# server of its bridgeOptions - { "server", "registry", "push" }, the file's "aas" member without "ngsild": its own
+# poller, writer and invoker, its own targets and token, its own MQTT client.
+#
+# The one mock is two servers here, http://localhost:<port>/srv-b and /srv-c (the mock skips a first path segment
+# "srv-..."), and it logs each request with its path: which server a Bridge reads, and where an invocation goes.
+#
+# The file names no server: the plugin's own Bridge has no link, and its AssetChannel is refused, saying so. plant2
+# (srv-b, push) and plant3 (srv-c) are made over the API; a third on srv-b is refused - an Operation goes to the
+# Bridge whose server.url its URL is under, so one Bridge per server.url. An AssetChannel on plant2 is read from
+# srv-b only, a change comes by plant2's own push, a write goes out to srv-b. Two Service Registrations on the same
+# entity, one per server: each Operation runs. A PATCH moves plant2 to a port where nothing answers, an invocation in
+# flight (the mock holds it 2 s) and one queued behind it: the first is answered, the queued one ends failed, saying
+# why, never sent; the AssetChannel dormant, saying so; one the plugin refuses leaves plant2 as it was; back - available again. After
+# plant2's DELETE, srv-b's Operation has no Bridge and is refused; srv-c's still runs, on plant3.
+#
+# REQUIRE_FEATURE: ASSET_CHANNELS
+# REQUIRE_FEATURE: SERVICE_EXECUTION
+# REQUIRE_FEATURE: BRIDGE_CRUD
+#
+--NAME--
+aas bridge - Bridges made over the API: their own links, one per server.url, Operations routed by it, PATCH and DELETE
+
+--TAGS--
+bridge aas crud
+
+--INIT--
+rm -rf "${AAS_TEST_DIR:?}"
+mkdir -p "$AAS_TEST_DIR"
+cat > $AAS_TEST_DIR/bridges.json <<J
+{ "aas": { "ngsild": { "defaultEntity": false, "assetChannels": {
+             "https://acme.example/ids/aas/press-99": { "entities": "natural" } } } } }
+J
+mqttStart
+mockStart --log-requests --push basyx
+brokerStart
+
+--RUN--
+X="http://localhost:$AAS_PORT/ngsi-ld/ex/v1"
+B="http://localhost:$AAS_PORT/ngsi-ld/v1"
+D=$AAS_TEST_DIR
+SH=https://acme.example/ids/aas/press-17
+OP=https://acme.example/ids/sm/press-17/operational
+E=$(urlEncode $OP)
+SM=$(python3 -c 'import base64, sys; print(base64.urlsafe_b64encode(sys.argv[1].encode()).decode().rstrip("="))' $OP)
+MQTT="\"push\": { \"url\": \"mqtt://localhost:$AAS_MQTT_PORT\" }"
+
+detail() {  # detail <file> - the status (last line), and the detail of an error
+  tail -1 "$1"
+  head -n -1 "$1" | python3 -c 'import sys, json
+t = sys.stdin.read().strip()
+if t: print(json.loads(t).get("detail"))'
+}
+bridgePost() {  # bridgePost <alias> <bridgeOptions>
+  curl -s -w "\n%{http_code}\n" "$X/bridges" -H 'Content-Type: application/json' \
+       -d "{ \"id\": \"urn:ngsi-ld:ContextBridge:$1\", \"type\": \"ContextBridge\", \"plugin\": \"aas\", \"bridgeOptions\": $2 }" > $D/post.out
+  detail $D/post.out
+}
+bridgePatch() {  # bridgePatch <alias> <bridgeOptions>
+  curl -s -w "\n%{http_code}\n" -X PATCH "$X/bridges/urn:ngsi-ld:ContextBridge:$1" -H 'Content-Type: application/json' \
+       -d "{ \"bridgeOptions\": $2 }" > $D/patch.out
+  detail $D/patch.out
+}
+server() {  # server <srv> [push] - bridgeOptions to the mock as server <srv>
+  echo "{ \"server\": { \"url\": \"http://localhost:$AAS_MOCK_PORT/$1\" }${2:+, $2} }"
+}
+requests() {  # requests - the mock's API requests since the last call: verb and the path's server, counted
+  awk '$1 ~ /^(GET|POST|PATCH|PUT)$/ && $3 ~ /^\// { split($3, p, "/"); print $1, "/" p[2], ($3 ~ /\/invoke$/) ? "invoke" : "" }' $D/server.log | sort | uniq -c | sed 's/^ *//; s/ *$//'
+  : > $D/server.log
+}
+reg() {  # reg <serviceName> <srv> <Operation> - a Service Registration of OP's Operation on server <srv>; the status
+  curl -s -o /dev/null -w "%{http_code}\n" "$B/serviceRegistrations" -H 'Content-Type: application/json' \
+       -d "{\"type\":\"ServiceRegistration\",\"endpoint\":\"aas+http://localhost:$AAS_MOCK_PORT/$2/submodels/$SM/submodel-elements/$3\",\"entities\":[{\"id\":\"$OP\",\"type\":\"OperationalData\"}],\"serviceInformation\":{\"serviceName\":\"$1\"}}"
+}
+invoke() {  # invoke <serviceName> <input> [n] - the status, and the output or the error's detail (n: its own scratch file)
+  local out=$D/invoke$3.out
+  curl -s -w "\n%{http_code}\n" "$B/entities/$E/services/$1" -H 'Content-Type: application/json' -d "$2" > $out
+  tail -1 $out
+  head -n -1 $out | python3 -c 'import json, sys
+t = sys.stdin.read().strip()
+b = json.loads(t) if t else None
+print(json.dumps(b.get("detail") if isinstance(b, dict) and "detail" in b and "status" in b else b, sort_keys=True))'
+}
+bridges() {  # each Bridge: alias, status, server.url
+  curl -s "$X/bridges" | python3 -c 'import sys, json
+for b in sorted(json.load(sys.stdin), key=lambda b: b["id"]):
+  print(b["id"].split(":")[-1], b["status"], b.get("bridgeOptions", {}).get("server", {}).get("url", "-"))'
+}
+
+
+echo "01. The file names no server - the plugin's own Bridge has no link: its AssetChannel dormant, saying why"
+echo "======================================================================================================"
+channelAwait https://acme.example/ids/aas/press-99 dormant
+assetChannels
+echo
+echo
+
+
+echo "02. POST plant2 (srv-b, push) and plant3 (srv-c) - 201 each"
+echo "==========================================================="
+bridgePost plant2 "$(server srv-b "$MQTT")"
+bridgePost plant3 "$(server srv-c)"
+bridges
+echo
+echo
+
+
+echo "03. Refused, 400 with the plugin's reason: a third on srv-b (the host in capitals - the same server), a member"
+echo "    the plugin does not take, no server"
+echo "=============================================================================================================="
+bridgePost plant4 "{ \"server\": { \"url\": \"http://LOCALHOST:$AAS_MOCK_PORT/srv-b\" } }"
+bridgePost plant4 "{ \"server\": { \"url\": \"http://localhost:$AAS_MOCK_PORT/srv-d\" }, \"pollInterval\": \"PT1S\" }"
+bridgePost plant4 '{ "registry": { "url": "http://localhost:1/x" } }'
+bridges
+echo
+echo
+
+
+echo "04. An AssetChannel on plant2, polled every 60 s - read from srv-b, nothing from srv-c (plant3 carries nothing)"
+echo "=============================================================================================================="
+: > $D/server.log
+curl -s -o /dev/null -w "%{http_code}\n" "$X/assetChannels" -H 'Content-Type: application/json' \
+     -d "{ \"type\": \"AssetChannel\", \"bridgeId\": \"urn:ngsi-ld:ContextBridge:plant2\", \"channelTarget\": \"$SH\", \"assetEntities\": \"natural\",
+           \"channelDirection\": \"both\", \"channelInfo\": [ { \"key\": \"pollInterval\", \"value\": \"PT60S\" } ] }"
+entityAwait $OP pressure 212.5
+channelAwait $SH available
+assetChannels
+requests
+echo
+echo
+
+
+echo "05. A change at the source - in at once, by plant2's own MQTT client (the next poll is a minute away)"
+echo "===================================================================================================="
+mqttSubscribed 'sm-repository/+/submodels/#' && echo "plant2 subscribed"
+mockSet $OP Pressure '"230"'
+entityAwait $OP pressure 230 3
+entityGet $OP pressure keyValues
+echo
+echo
+
+
+echo "06. PATCH pressure 300 - written to srv-b through plant2"
+echo "========================================================"
+: > $D/server.log
+attrPatch $OP pressure '{"value": 300}'
+serverAwait 'PATCH OperationalData.Pressure 300'
+requests
+echo
+echo
+
+
+echo "07. SetSpeed on srv-b and Log on srv-c, both of OperationalData - each run, on its own server"
+echo "============================================================================================"
+reg setSpeedB srv-b SetSpeed
+reg logC      srv-c Log
+: > $D/server.log
+invoke setSpeedB '{"speed": 12.5, "ramp": true}'
+invoke logC '{"lines": "a"}'
+requests
+echo
+echo
+
+
+echo "08. Two SetSpeed calls, the server 2 s slow: one in flight, one queued; PATCH plant2 to a port where no server"
+echo "    answers - 204; the first answered, the queued one failed, saying why, never sent; the AssetChannel dormant"
+echo "=============================================================================================================="
+curl -s -o /dev/null "localhost:$AAS_MOCK_PORT/test/hold" -d '{"seconds": 2}'
+: > $D/server.log
+invoke setSpeedB '{"speed": 20, "ramp": false}' 1 > $D/first.txt &
+serverAwait "invoke OperationalData.SetSpeed speed=20 ramp=false" > /dev/null
+invoke setSpeedB '{"speed": 30, "ramp": false}' 2 > $D/second.txt &
+sleep 0.5
+bridgePatch plant2 "{ \"server\": { \"url\": \"http://localhost:1/srv-b\" } }"
+wait
+cat $D/first.txt $D/second.txt
+grep '^invoke ' $D/server.log
+curl -s -o /dev/null "localhost:$AAS_MOCK_PORT/test/hold" -d '{"seconds": 0}'
+channelAwait $SH dormant
+assetChannels
+echo
+echo
+
+
+echo "09. PATCH plant2 with no server - 400, the plugin's reason; plant2 as it was"
+echo "============================================================================"
+bridgePatch plant2 '{ "push": { "url": "mqtt://localhost:1" } }'
+bridges
+echo
+echo
+
+
+echo "10. PATCH plant2 onto srv-c, plant3's server - 400; back to srv-b - 204, available again, a change read"
+echo "======================================================================================================"
+bridgePatch plant2 "$(server srv-c)"
+bridgePatch plant2 "$(server srv-b "$MQTT")"
+channelAwait $SH available
+mockSet $OP Pressure '"240"'
+entityAwait $OP pressure 240 3
+entityGet $OP pressure keyValues
+echo
+echo
+
+
+echo "11. DELETE plant2 - 204, its AssetChannel with it; srv-b's SetSpeed has no Bridge now: refused; srv-c's Log runs"
+echo "================================================================================================================"
+curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "$X/bridges/urn:ngsi-ld:ContextBridge:plant2"
+bridges
+assetChannels
+: > $D/server.log
+invoke setSpeedB '{"speed": 1, "ramp": false}'
+invoke logC '{"lines": "b"}'
+requests
+echo
+echo
+
+
+--TEARDOWN--
+brokerStop
+mockStop
+mqttStop
+
+--EXPECT--
+01. The file names no server - the plugin's own Bridge has no link: its AssetChannel dormant, saying why
+======================================================================================================
+https://acme.example/ids/aas/press-99 dormant this Bridge has no server - set aas.server.url in the bridge configuration in valuesIn=0 valuesOut=-
+
+
+02. POST plant2 (srv-b, push) and plant3 (srv-c) - 201 each
+===========================================================
+201
+201
+aas available -
+plant2 available http://localhost:18081/srv-b
+plant3 available http://localhost:18081/srv-c
+
+
+03. Refused, 400 with the plugin's reason: a third on srv-b (the host in capitals - the same server), a member
+    the plugin does not take, no server
+==============================================================================================================
+400
+bridge plugin 'aas' would not bring 'plant4' up: bridgeOptions.server.url - the Bridge 'plant2' has that server already (one Bridge per server: an Operation goes to the Bridge of its server)
+400
+bridge plugin 'aas' would not bring 'plant4' up: bridgeOptions.pollInterval - the aas bridge takes server, registry and push
+400
+bridge plugin 'aas' would not bring 'plant4' up: bridgeOptions.server - { "url": "http[s]://<host>[:<port>][/<base path>]" }, where the AAS API is
+aas available -
+plant2 available http://localhost:18081/srv-b
+plant3 available http://localhost:18081/srv-c
+
+
+04. An AssetChannel on plant2, polled every 60 s - read from srv-b, nothing from srv-c (plant3 carries nothing)
+==============================================================================================================
+201
+https://acme.example/ids/aas/press-17 available - both valuesIn=0 valuesOut=0
+https://acme.example/ids/aas/press-99 dormant this Bridge has no server - set aas.server.url in the bridge configuration in valuesIn=0 valuesOut=-
+3 GET /srv-b
+
+
+05. A change at the source - in at once, by plant2's own MQTT client (the next poll is a minute away)
+====================================================================================================
+plant2 subscribed
+{
+  "id": "https://acme.example/ids/sm/press-17/operational",
+  "pressure": 230,
+  "type": "OperationalData"
+}
+
+
+06. PATCH pressure 300 - written to srv-b through plant2
+========================================================
+204
+PATCH OperationalData.Pressure 300
+1 PATCH /srv-b
+
+
+07. SetSpeed on srv-b and Log on srv-c, both of OperationalData - each run, on its own server
+============================================================================================
+201
+201
+200
+{"previous": 0}
+200
+{"count": 1}
+1 GET /srv-b
+1 GET /srv-c
+1 POST /srv-b invoke
+1 POST /srv-c invoke
+
+
+08. Two SetSpeed calls, the server 2 s slow: one in flight, one queued; PATCH plant2 to a port where no server
+    answers - 204; the first answered, the queued one failed, saying why, never sent; the AssetChannel dormant
+==============================================================================================================
+204
+200
+{"previous": 12.5}
+502
+"the Bridge's bridgeOptions were changed before the invocation ran"
+invoke OperationalData.SetSpeed speed=20 ramp=false
+https://acme.example/ids/aas/press-17 dormant GET /shells/aHR0cHM6Ly9hY21lLmV4YW1wbGUvaWRzL2Fhcy9wcmVzcy0xNw: connect: Connection refused both valuesIn=1 valuesOut=1
+https://acme.example/ids/aas/press-99 dormant this Bridge has no server - set aas.server.url in the bridge configuration in valuesIn=0 valuesOut=-
+
+
+09. PATCH plant2 with no server - 400, the plugin's reason; plant2 as it was
+============================================================================
+400
+bridge plugin 'aas' would not take the new bridgeOptions of 'plant2': bridgeOptions.server - { "url": "http[s]://<host>[:<port>][/<base path>]" }, where the AAS API is
+aas available -
+plant2 available http://localhost:1/srv-b
+plant3 available http://localhost:18081/srv-c
+
+
+10. PATCH plant2 onto srv-c, plant3's server - 400; back to srv-b - 204, available again, a change read
+======================================================================================================
+400
+bridge plugin 'aas' would not take the new bridgeOptions of 'plant2': bridgeOptions.server.url - the Bridge 'plant3' has that server already (one Bridge per server: an Operation goes to the Bridge of its server)
+204
+{
+  "id": "https://acme.example/ids/sm/press-17/operational",
+  "pressure": 240,
+  "type": "OperationalData"
+}
+
+
+11. DELETE plant2 - 204, its AssetChannel with it; srv-b's SetSpeed has no Bridge now: refused; srv-c's Log runs
+================================================================================================================
+204
+aas available -
+plant3 available http://localhost:18081/srv-c
+https://acme.example/ids/aas/press-99 dormant this Bridge has no server - set aas.server.url in the bridge configuration in valuesIn=0 valuesOut=-
+503
+"no loaded bridge executes this service"
+200
+{"count": 1}
+1 GET /srv-c
+1 POST /srv-c invoke
+
+

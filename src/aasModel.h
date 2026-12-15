@@ -100,9 +100,10 @@ typedef struct AasRead
 // status the server answered. Anything but 200: why, in whyBuf.
 // With a registry (registryP not NULL): a shell its descriptor names (GET /shell-descriptors/{id}) read from
 // the descriptor's endpoint, each of its submodels from its submodelDescriptor's - a submodel not among them from
-// the shell's server; a root the registry does not know (404) from tP
+// the shell's server; a root the registry does not know (404) from tP. targetsP: the Bridge's (aasTargetOf), where
+// a descriptor's endpoint is reached
 //
-extern int aasModelRead(AasTarget* tP, AasTarget* registryP, CorAlloc* kaP, const char* rootId, AasRead* rP, char* whyBuf, int whyLen);
+extern int aasModelRead(AasTarget* tP, AasTarget* registryP, AasTargets* targetsP, CorAlloc* kaP, const char* rootId, AasRead* rP, char* whyBuf, int whyLen);
 
 
 

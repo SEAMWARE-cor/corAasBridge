@@ -43,17 +43,19 @@
 
 // -----------------------------------------------------------------------------
 //
-// push - the MQTT client
+// AasPush - a Bridge's MQTT client
 //
-static struct
+struct AasPush
 {
   struct mosquitto*  mosqP;
+  AasConn*           connP;                           // whose AssetChannels an event makes read
+  char               tag[160];                        // the log lines' "aas" - "aas '<alias>'" for a Bridge made over the API
   char               host[256];
   int                port;
   bool               lost;                            // the connection lost, said once
   bool               connected;                       // connected at least once
   char               lastError[256];                  // libmosquitto's last error (its log): the TLS failure's OpenSSL text
-} push = { NULL, "", 0, false, false, "" };
+};
 
 
 
@@ -64,11 +66,12 @@ static struct
 //
 static void onLog(struct mosquitto* mosqP, void* userData, int level, const char* text)
 {
+  AasPush* pP = (AasPush*) userData;
+
   (void) mosqP;
-  (void) userData;
 
   if ((level == MOSQ_LOG_ERR) && (text != NULL))
-    snprintf(push.lastError, sizeof(push.lastError), "%s", text);
+    snprintf(pP->lastError, sizeof(pP->lastError), "%s", text);
 }
 
 
@@ -79,20 +82,20 @@ static void onLog(struct mosquitto* mosqP, void* userData, int level, const char
 //
 static void onConnect(struct mosquitto* mosqP, void* userData, int rc)
 {
-  (void) userData;
+  AasPush* pP = (AasPush*) userData;
 
   if (rc != 0)
   {
-    COR_W("aas: push: the MQTT broker %s:%d refused the connection: %s", push.host, push.port, mosquitto_connack_string(rc));
+    COR_W("%s: push: the MQTT broker %s:%d refused the connection: %s", pP->tag, pP->host, pP->port, mosquitto_connack_string(rc));
     return;
   }
 
   mosquitto_subscribe(mosqP, NULL, "sm-repository/+/submodels/#", 0);   // BaSyx (its mqtt feature)
   mosquitto_subscribe(mosqP, NULL, "events/+", 0);                      // FA³ST (MessageBusMqtt, topicPrefix "events/")
 
-  COR_I("aas: push: connected to the MQTT broker %s:%d", push.host, push.port);
-  push.lost      = false;
-  push.connected = true;
+  COR_I("%s: push: connected to the MQTT broker %s:%d", pP->tag, pP->host, pP->port);
+  pP->lost      = false;
+  pP->connected = true;
 }
 
 
@@ -102,18 +105,18 @@ static void onConnect(struct mosquitto* mosqP, void* userData, int rc)
 // connectionGone - no connection, or none any more: said once, why - libmosquitto's last error, else rc's text.
 // A connection that fails at once (mosquitto_connect_async) and one that fails in the loop are told alike
 //
-static void connectionGone(int rc)
+static void connectionGone(AasPush* pP, int rc)
 {
-  if (push.lost == false)
+  if (pP->lost == false)
   {
-    const char* why = (push.lastError[0] != 0) ? push.lastError : mosquitto_strerror(rc);
+    const char* why = (pP->lastError[0] != 0) ? pP->lastError : mosquitto_strerror(rc);
 
-    if (push.connected == true)
-      COR_W("aas: push: the connection to the MQTT broker %s:%d lost (%s) - polled only, until it is back", push.host, push.port, why);
+    if (pP->connected == true)
+      COR_W("%s: push: the connection to the MQTT broker %s:%d lost (%s) - polled only, until it is back", pP->tag, pP->host, pP->port, why);
     else
-      COR_W("aas: push: no connection to the MQTT broker %s:%d (%s) - polled only, tried again", push.host, push.port, why);
-    push.lost         = true;
-    push.lastError[0] = 0;
+      COR_W("%s: push: no connection to the MQTT broker %s:%d (%s) - polled only, tried again", pP->tag, pP->host, pP->port, why);
+    pP->lost         = true;
+    pP->lastError[0] = 0;
   }
 }
 
@@ -126,10 +129,9 @@ static void connectionGone(int rc)
 static void onDisconnect(struct mosquitto* mosqP, void* userData, int rc)
 {
   (void) mosqP;
-  (void) userData;
 
   if (rc != 0)
-    connectionGone(rc);
+    connectionGone((AasPush*) userData, rc);
 }
 
 
@@ -204,8 +206,9 @@ static bool payloadSubmodel(const struct mosquitto_message* msgP, char* idBuf, i
 //
 static void onMessage(struct mosquitto* mosqP, void* userData, const struct mosquitto_message* msgP)
 {
+  AasPush* pP = (AasPush*) userData;
+
   (void) mosqP;
-  (void) userData;
 
   const char* topic = msgP->topic;
   char        id[2048];
@@ -251,20 +254,24 @@ static void onMessage(struct mosquitto* mosqP, void* userData, const struct mosq
   if (found == false)
     return;
 
-  int endpoints = aasSubmodelChanged(id);
+  int endpoints = aasSubmodelChanged(pP->connP, id);
 
-  COR_V("aas: push: %s - submodel '%s', %d AssetChannel(s) read now", topic, id, endpoints);
+  COR_V("%s: push: %s - submodel '%s', %d AssetChannel(s) read now", pP->tag, topic, id, endpoints);
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// aasPushStart -
+// pushStart - aasPushStart's work, on pP (aasPushStop releases what it got so far). NULL: started; else why
 //
-const char* aasPushStart(const AasPushConfig* cP)
+static const char* pushStart(AasPush* pP, const AasPushConfig* cP, AasConn* connP, const char* tag, char* whyBuf, int whyLen)
 {
   const char* url   = cP->url;
+
+  pP->connP = connP;
+  snprintf(pP->tag, sizeof(pP->tag), "%s", tag);
+
   bool        tls   = (strncmp(url, "mqtts://", 8) == 0);
   const char* hostP = (strncmp(url, "mqtt://", 7) == 0) ? &url[7] : (tls == true) ? &url[8] : NULL;
 
@@ -283,12 +290,12 @@ const char* aasPushStart(const AasPushConfig* cP)
   const char* colon = strchr(hostP, ':');
   int         len   = (colon != NULL) ? (int) (colon - hostP) : (int) strcspn(hostP, "/");
 
-  if ((len == 0) || (len >= (int) sizeof(push.host)))
+  if ((len == 0) || (len >= (int) sizeof(pP->host)))
     return "push.url - no host";
 
-  memcpy(push.host, hostP, len);
-  push.host[len] = 0;
-  push.port      = (tls == true) ? 8883 : 1883;
+  memcpy(pP->host, hostP, len);
+  pP->host[len] = 0;
+  pP->port      = (tls == true) ? 8883 : 1883;
 
   if (colon != NULL)
   {
@@ -298,7 +305,7 @@ const char* aasPushStart(const AasPushConfig* cP)
     if ((port <= 0) || (port > 65535) || ((*end != 0) && (*end != '/')))
       return "push.url - the port is no number of 1-65535";
 
-    push.port = (int) port;
+    pP->port = (int) port;
   }
 
   //
@@ -313,14 +320,11 @@ const char* aasPushStart(const AasPushConfig* cP)
 
   mosquitto_lib_init();
 
-  if ((push.mosqP = mosquitto_new((cP->clientId != NULL) ? cP->clientId : clientId, true, NULL)) == NULL)
+  if ((pP->mosqP = mosquitto_new((cP->clientId != NULL) ? cP->clientId : clientId, true, pP)) == NULL)
     return "push: the MQTT client could not be made";
 
-  if ((cP->username != NULL) && (mosquitto_username_pw_set(push.mosqP, cP->username, cP->password) != MOSQ_ERR_SUCCESS))
-  {
-    aasPushStop();
+  if ((cP->username != NULL) && (mosquitto_username_pw_set(pP->mosqP, cP->username, cP->password) != MOSQ_ERR_SUCCESS))
     return "push: the username could not be set";
-  }
 
   if (tls == true)
   {
@@ -329,43 +333,57 @@ const char* aasPushStart(const AasPushConfig* cP)
     // chain nor the host name). The plugin's own: clientCert, its key in clientKey or in the same file
     //
     const char* key = (cP->clientKey != NULL) ? cP->clientKey : cP->clientCert;
-    int         rc  = mosquitto_tls_set(push.mosqP, cP->caFile, (cP->caFile == NULL) ? "/etc/ssl/certs" : NULL, cP->clientCert, key, NULL);
+    int         rc  = mosquitto_tls_set(pP->mosqP, cP->caFile, (cP->caFile == NULL) ? "/etc/ssl/certs" : NULL, cP->clientCert, key, NULL);
 
     if (rc != MOSQ_ERR_SUCCESS)
     {
-      static char why[300];
-
-      snprintf(why, sizeof(why), "push: TLS - %s (caFile, clientCert, clientKey: PEM files that can be read, the key not encrypted)",
+      snprintf(whyBuf, whyLen, "push: TLS - %s (caFile, clientCert, clientKey: PEM files that can be read, the key not encrypted)",
                mosquitto_strerror(rc));
-      aasPushStop();
-      return why;
+      return whyBuf;
     }
 
     if (cP->insecure == true)
     {
-      mosquitto_tls_opts_set(push.mosqP, 0, NULL, NULL);   // SSL_VERIFY_NONE
-      mosquitto_tls_insecure_set(push.mosqP, true);
+      mosquitto_tls_opts_set(pP->mosqP, 0, NULL, NULL);   // SSL_VERIFY_NONE
+      mosquitto_tls_insecure_set(pP->mosqP, true);
     }
   }
 
-  mosquitto_log_callback_set(push.mosqP, onLog);
-  mosquitto_connect_callback_set(push.mosqP, onConnect);
-  mosquitto_disconnect_callback_set(push.mosqP, onDisconnect);
-  mosquitto_message_callback_set(push.mosqP, onMessage);
-  mosquitto_reconnect_delay_set(push.mosqP, 1, 30, true);
+  mosquitto_log_callback_set(pP->mosqP, onLog);
+  mosquitto_connect_callback_set(pP->mosqP, onConnect);
+  mosquitto_disconnect_callback_set(pP->mosqP, onDisconnect);
+  mosquitto_message_callback_set(pP->mosqP, onMessage);
+  mosquitto_reconnect_delay_set(pP->mosqP, 1, 30, true);
 
-  int rc = mosquitto_connect_async(push.mosqP, push.host, push.port, 30);
+  int rc = mosquitto_connect_async(pP->mosqP, pP->host, pP->port, 30);
 
   if (rc != MOSQ_ERR_SUCCESS)
-    connectionGone(rc);                               // the loop tries again
+    connectionGone(pP, rc);                               // the loop tries again
 
-  if (mosquitto_loop_start(push.mosqP) != MOSQ_ERR_SUCCESS)
-  {
-    mosquitto_destroy(push.mosqP);
-    push.mosqP = NULL;
+  if (mosquitto_loop_start(pP->mosqP) != MOSQ_ERR_SUCCESS)
     return "push: the MQTT client's thread could not be started";
-  }
 
+  return NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasPushStart -
+//
+AasPush* aasPushStart(const AasPushConfig* cP, AasConn* connP, const char* tag, char* whyBuf, int whyLen)
+{
+  AasPush*    pP    = calloc(1, sizeof(AasPush));
+  const char* why   = (pP == NULL) ? "out of memory" : pushStart(pP, cP, connP, tag, whyBuf, whyLen);
+
+  if (why == NULL)
+    return pP;
+
+  if (why != whyBuf)
+    snprintf(whyBuf, whyLen, "%s", why);
+
+  aasPushStop(pP);
   return NULL;
 }
 
@@ -375,16 +393,17 @@ const char* aasPushStart(const AasPushConfig* cP)
 //
 // aasPushStop -
 //
-void aasPushStop(void)
+void aasPushStop(AasPush* pP)
 {
-  if (push.mosqP == NULL)
+  if (pP == NULL)
     return;
 
-  mosquitto_disconnect(push.mosqP);
-  mosquitto_loop_stop(push.mosqP, true);              // not started yet: MOSQ_ERR_INVAL, harmless
-  mosquitto_destroy(push.mosqP);
-  push.mosqP     = NULL;
-  push.lost         = false;
-  push.connected    = false;
-  push.lastError[0] = 0;
+  if (pP->mosqP != NULL)
+  {
+    mosquitto_disconnect(pP->mosqP);
+    mosquitto_loop_stop(pP->mosqP, true);             // not started yet: MOSQ_ERR_INVAL, harmless
+    mosquitto_destroy(pP->mosqP);
+  }
+
+  free(pP);
 }

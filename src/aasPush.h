@@ -7,7 +7,7 @@
 // Copyright 2026 Seamware
 // SPDX-License-Identifier: Apache-2.0
 //
-// Push, opt-in: the change events an AAS server publishes to an MQTT broker, subscribed to - each event
+// Push, opt-in, per Bridge: the change events its AAS server publishes to an MQTT broker, subscribed to - each event
 // about a submodel makes the AssetChannels that have it read at once, instead of at their next poll. Polling
 // goes on: an event missed, or the connection lost, costs at most a pollInterval.
 //
@@ -17,6 +17,16 @@
 // system's CAs) unless insecure, clientCert/clientKey the plugin's own; a username and password if given.
 //
 #include <stdbool.h>                                  // bool
+
+#include "aasBridge.h"                                // AasConn
+
+
+
+// -----------------------------------------------------------------------------
+//
+// AasPush - a Bridge's MQTT client (aasPushStart)
+//
+typedef struct AasPush AasPush;
 
 
 
@@ -40,17 +50,18 @@ typedef struct AasPushConfig
 
 // -----------------------------------------------------------------------------
 //
-// aasPushStart - url: mqtt://<host>[:<port>] (1883), mqtts://<host>[:<port>] (8883). NULL: started (connected or
-// not - it is retried); else why not (a malformed url, a file TLS cannot use)
+// aasPushStart - url: mqtt://<host>[:<port>] (1883), mqtts://<host>[:<port>] (8883); an event about a submodel
+// makes connP's AssetChannels that have it read at once. tag: the log lines' prefix ("aas", "aas '<alias>'").
+// The client (connected or not - it is retried); NULL: why not in whyBuf (a malformed url, a file TLS cannot use)
 //
-extern const char* aasPushStart(const AasPushConfig* cP);
+extern AasPush* aasPushStart(const AasPushConfig* cP, AasConn* connP, const char* tag, char* whyBuf, int whyLen);
 
 
 
 // -----------------------------------------------------------------------------
 //
-// aasPushStop - disconnected, the thread joined: no event after it returns
+// aasPushStop - disconnected, the thread joined, pP gone: no event after it returns (NULL: nothing)
 //
-extern void aasPushStop(void);
+extern void aasPushStop(AasPush* pP);
 
 #endif  // AAS_PUSH_H_

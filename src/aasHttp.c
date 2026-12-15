@@ -654,9 +654,9 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
 
 // -----------------------------------------------------------------------------
 //
-// targets - the servers' targets aasTargetOf made, by base URL; home, the configured server's
+// AasTargets - a Bridge's servers' targets aasTargetOf made, by base URL; home, its configured server's
 //
-static struct
+struct AasTargets
 {
   pthread_mutex_t  mutex;
   AasTarget        home;
@@ -664,7 +664,23 @@ static struct
   int              count;
   char*            urlV[64];
   AasTarget*       targetV[64];
-} targets = { PTHREAD_MUTEX_INITIALIZER };
+};
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasTargetsCreate -
+//
+AasTargets* aasTargetsCreate(void)
+{
+  AasTargets* tsP = calloc(1, sizeof(AasTargets));
+
+  if (tsP != NULL)
+    pthread_mutex_init(&tsP->mutex, NULL);
+
+  return tsP;
+}
 
 
 
@@ -672,18 +688,18 @@ static struct
 //
 // aasTargetsHome -
 //
-void aasTargetsHome(const AasTarget* homeP, const AasTls* tlsP)
+void aasTargetsHome(AasTargets* tsP, const AasTarget* homeP, const AasTls* tlsP)
 {
-  pthread_mutex_lock(&targets.mutex);
+  pthread_mutex_lock(&tsP->mutex);
 
-  targets.home            = *homeP;
-  targets.home.sslCtx     = NULL;                     // not ours: the host, port, scheme and credentials only
-  targets.tls.caFile      = (tlsP->caFile     != NULL) ? strdup(tlsP->caFile)     : NULL;
-  targets.tls.insecure    = tlsP->insecure;
-  targets.tls.clientCert  = (tlsP->clientCert != NULL) ? strdup(tlsP->clientCert) : NULL;
-  targets.tls.clientKey   = (tlsP->clientKey  != NULL) ? strdup(tlsP->clientKey)  : NULL;
+  tsP->home            = *homeP;
+  tsP->home.sslCtx     = NULL;                        // not ours: the host, port, scheme and credentials only
+  tsP->tls.caFile      = (tlsP->caFile     != NULL) ? strdup(tlsP->caFile)     : NULL;
+  tsP->tls.insecure    = tlsP->insecure;
+  tsP->tls.clientCert  = (tlsP->clientCert != NULL) ? strdup(tlsP->clientCert) : NULL;
+  tsP->tls.clientKey   = (tlsP->clientKey  != NULL) ? strdup(tlsP->clientKey)  : NULL;
 
-  pthread_mutex_unlock(&targets.mutex);
+  pthread_mutex_unlock(&tsP->mutex);
 }
 
 
@@ -692,17 +708,17 @@ void aasTargetsHome(const AasTarget* homeP, const AasTls* tlsP)
 //
 // aasTargetOf -
 //
-AasTarget* aasTargetOf(const char* baseUrl, char* whyBuf, int whyLen)
+AasTarget* aasTargetOf(AasTargets* tsP, const char* baseUrl, char* whyBuf, int whyLen)
 {
   AasTarget* tP = NULL;
 
-  pthread_mutex_lock(&targets.mutex);
+  pthread_mutex_lock(&tsP->mutex);
 
-  for (int ix = 0; ix < targets.count; ix++)
+  for (int ix = 0; ix < tsP->count; ix++)
   {
-    if (strcmp(targets.urlV[ix], baseUrl) == 0)
+    if (strcmp(tsP->urlV[ix], baseUrl) == 0)
     {
-      tP = targets.targetV[ix];
+      tP = tsP->targetV[ix];
       break;
     }
   }
@@ -710,33 +726,33 @@ AasTarget* aasTargetOf(const char* baseUrl, char* whyBuf, int whyLen)
   if (tP == NULL)
   {
     AasTarget   probe;
-    AasTls      other = { targets.tls.caFile, targets.tls.insecure, NULL, NULL };
+    AasTls      other = { tsP->tls.caFile, tsP->tls.insecure, NULL, NULL };
     const char* why   = aasTargetInit(&probe, baseUrl, NULL, &other);
-    bool        home  = (why == NULL) && (strcmp(probe.host, targets.home.host) == 0) && (probe.port == targets.home.port) && (probe.tls == targets.home.tls);
+    bool        home  = (why == NULL) && (strcmp(probe.host, tsP->home.host) == 0) && (probe.port == tsP->home.port) && (probe.tls == tsP->home.tls);
 
     //
     // The configured server's host: its credentials, and the plugin's certificate
     //
-    if ((home == true) && (targets.tls.clientCert != NULL))
+    if ((home == true) && (tsP->tls.clientCert != NULL))
     {
       aasTargetRelease(&probe);
-      why = aasTargetInit(&probe, baseUrl, NULL, &targets.tls);
+      why = aasTargetInit(&probe, baseUrl, NULL, &tsP->tls);
     }
 
     if ((why == NULL) && (home == true))
     {
-      snprintf(probe.authorization, sizeof(probe.authorization), "%s", targets.home.authorization);
-      probe.oauth2 = targets.home.oauth2;
+      snprintf(probe.authorization, sizeof(probe.authorization), "%s", tsP->home.authorization);
+      probe.oauthP = tsP->home.oauthP;
     }
 
     if (why != NULL)
       snprintf(whyBuf, whyLen, "%s: %s", baseUrl, why);
-    else if (targets.count >= (int) (sizeof(targets.targetV) / sizeof(targets.targetV[0])))
+    else if (tsP->count >= (int) (sizeof(tsP->targetV) / sizeof(tsP->targetV[0])))
     {
-      snprintf(whyBuf, whyLen, "%s: more than %d servers", baseUrl, targets.count);
+      snprintf(whyBuf, whyLen, "%s: more than %d servers", baseUrl, tsP->count);
       aasTargetRelease(&probe);
     }
-    else if (((tP = malloc(sizeof(AasTarget))) == NULL) || ((targets.urlV[targets.count] = strdup(baseUrl)) == NULL))
+    else if (((tP = malloc(sizeof(AasTarget))) == NULL) || ((tsP->urlV[tsP->count] = strdup(baseUrl)) == NULL))
     {
       snprintf(whyBuf, whyLen, "out of memory");
       aasTargetRelease(&probe);
@@ -746,11 +762,11 @@ AasTarget* aasTargetOf(const char* baseUrl, char* whyBuf, int whyLen)
     else
     {
       *tP = probe;
-      targets.targetV[targets.count++] = tP;
+      tsP->targetV[tsP->count++] = tP;
     }
   }
 
-  pthread_mutex_unlock(&targets.mutex);
+  pthread_mutex_unlock(&tsP->mutex);
   return tP;
 }
 
@@ -760,45 +776,45 @@ AasTarget* aasTargetOf(const char* baseUrl, char* whyBuf, int whyLen)
 //
 // aasTargetsRelease -
 //
-void aasTargetsRelease(void)
+void aasTargetsRelease(AasTargets* tsP)
 {
-  pthread_mutex_lock(&targets.mutex);
+  if (tsP == NULL)
+    return;
 
-  for (int ix = 0; ix < targets.count; ix++)
+  pthread_mutex_lock(&tsP->mutex);
+
+  for (int ix = 0; ix < tsP->count; ix++)
   {
-    aasTargetRelease(targets.targetV[ix]);
-    free(targets.targetV[ix]);
-    free(targets.urlV[ix]);
+    aasTargetRelease(tsP->targetV[ix]);
+    free(tsP->targetV[ix]);
+    free(tsP->urlV[ix]);
   }
 
-  if (targets.tls.caFile     != NULL) free((char*) targets.tls.caFile);
-  if (targets.tls.clientCert != NULL) free((char*) targets.tls.clientCert);
-  if (targets.tls.clientKey  != NULL) free((char*) targets.tls.clientKey);
+  if (tsP->tls.caFile     != NULL) free((char*) tsP->tls.caFile);
+  if (tsP->tls.clientCert != NULL) free((char*) tsP->tls.clientCert);
+  if (tsP->tls.clientKey  != NULL) free((char*) tsP->tls.clientKey);
 
-  memset(&targets.home, 0, sizeof(targets.home));
-  memset(&targets.tls,  0, sizeof(targets.tls));
-  targets.count = 0;
-
-  pthread_mutex_unlock(&targets.mutex);
+  pthread_mutex_unlock(&tsP->mutex);
+  pthread_mutex_destroy(&tsP->mutex);
+  free(tsP);
 }
 
 
 
 // -----------------------------------------------------------------------------
 //
-// oauth - the OAuth2 client credentials grant: the token endpoint, the request for a token, the token
+// AasOauth - the OAuth2 client credentials grant: the token endpoint, the request for a token, the token
 //
-static struct
+struct AasOauth
 {
   pthread_mutex_t  mutex;
-  bool             on;
   AasTarget        endpoint;                          // the token endpoint, its path the base path
   char             basic[1024];                       // "Basic <base64 of id:secret>"
   char             body[1024];                        // "grant_type=client_credentials[&scope=...]"
   char             token[4096];                       // "Bearer <access_token>"; "": none
   time_t           until;                             // fetched again from then on; 0: when a request is refused
   int              generation;                        // which token: a 401 drops only the one it was sent with
-} oauth = { PTHREAD_MUTEX_INITIALIZER, false };
+};
 
 
 
@@ -872,51 +888,57 @@ static bool base64(const char* in, char* out, int size)
 //
 // aasOauth2Init -
 //
-const char* aasOauth2Init(const char* tokenUrl, const char* clientId, const char* clientSecret, const char* scope, const AasTls* tlsP)
+const char* aasOauth2Init(AasOauth** oauthPP, const char* tokenUrl, const char* clientId, const char* clientSecret, const char* scope, const AasTls* tlsP)
 {
-  char id[256];
-  char secret[512];
-  char pair[1024];
+  char        id[256];
+  char        secret[512];
+  char        pair[1024];
+  const char* why = NULL;
+  AasOauth*   oP  = calloc(1, sizeof(AasOauth));
 
-  const char* why = aasTargetInit(&oauth.endpoint, tokenUrl, NULL, tlsP);
+  *oauthPP = NULL;
 
-  if (why != NULL)
+  if (oP == NULL)
+    return "out of memory";
+
+  if ((why = aasTargetInit(&oP->endpoint, tokenUrl, NULL, tlsP)) != NULL)
+  {
+    free(oP);
     return (strncmp(why, "server.url", 10) == 0) ? "server.oauth2.tokenUrl is http[s]://<host>[:<port>]/<path>" : why;
+  }
 
   if ((formEncode(clientId, id, sizeof(id)) == false) || (formEncode(clientSecret, secret, sizeof(secret)) == false))
+    why = "server.oauth2: the client id or its secret is too long";
+  else
   {
-    aasTargetRelease(&oauth.endpoint);
-    return "server.oauth2: the client id or its secret is too long";
+    snprintf(pair, sizeof(pair), "%s:%s", id, secret);
+    strcpy(oP->basic, "Basic ");
+
+    if (base64(pair, &oP->basic[6], sizeof(oP->basic) - 6) == false)
+      why = "server.oauth2: the client id or its secret is too long";
   }
 
-  snprintf(pair, sizeof(pair), "%s:%s", id, secret);
-  strcpy(oauth.basic, "Basic ");
+  strcpy(oP->body, "grant_type=client_credentials");
 
-  if (base64(pair, &oauth.basic[6], sizeof(oauth.basic) - 6) == false)
-  {
-    aasTargetRelease(&oauth.endpoint);
-    return "server.oauth2: the client id or its secret is too long";
-  }
-
-  strcpy(oauth.body, "grant_type=client_credentials");
-
-  if (scope != NULL)
+  if ((why == NULL) && (scope != NULL))
   {
     char encoded[900];
 
     if (formEncode(scope, encoded, sizeof(encoded)) == false)
-    {
-      aasTargetRelease(&oauth.endpoint);
-      return "server.oauth2.scope is too long";
-    }
-
-    snprintf(&oauth.body[strlen(oauth.body)], sizeof(oauth.body) - strlen(oauth.body), "&scope=%s", encoded);
+      why = "server.oauth2.scope is too long";
+    else
+      snprintf(&oP->body[strlen(oP->body)], sizeof(oP->body) - strlen(oP->body), "&scope=%s", encoded);
   }
 
-  oauth.token[0]   = 0;
-  oauth.until      = 0;
-  oauth.generation = 0;
-  oauth.on         = true;
+  if (why != NULL)
+  {
+    aasTargetRelease(&oP->endpoint);
+    free(oP);
+    return why;
+  }
+
+  pthread_mutex_init(&oP->mutex, NULL);
+  *oauthPP = oP;
   return NULL;
 }
 
@@ -926,18 +948,16 @@ const char* aasOauth2Init(const char* tokenUrl, const char* clientId, const char
 //
 // aasOauth2Release -
 //
-void aasOauth2Release(void)
+void aasOauth2Release(AasOauth* oP)
 {
-  pthread_mutex_lock(&oauth.mutex);
+  if (oP == NULL)
+    return;
 
-  if (oauth.on == true)
-    aasTargetRelease(&oauth.endpoint);
-
-  memset(oauth.basic, 0, sizeof(oauth.basic));
-  memset(oauth.token, 0, sizeof(oauth.token));
-  oauth.on = false;
-
-  pthread_mutex_unlock(&oauth.mutex);
+  aasTargetRelease(&oP->endpoint);
+  memset(oP->basic, 0, sizeof(oP->basic));
+  memset(oP->token, 0, sizeof(oP->token));
+  pthread_mutex_destroy(&oP->mutex);
+  free(oP);
 }
 
 
@@ -946,14 +966,14 @@ void aasOauth2Release(void)
 //
 // tokenFetch - a token from the endpoint (the mutex held): { "access_token", "token_type", "expires_in" }
 //
-static bool tokenFetch(int timeoutMs)
+static bool tokenFetch(AasOauth* oP, int timeoutMs)
 {
   Body* bP = calloc(1, sizeof(Body));
 
   if (bP == NULL)
     return false;
 
-  int status = exchange(&oauth.endpoint, "POST", "", oauth.body, "application/x-www-form-urlencoded", oauth.basic, "application/json", bP, timeoutMs, NULL);
+  int status = exchange(&oP->endpoint, "POST", "", oP->body, "application/x-www-form-urlencoded", oP->basic, "application/json", bP, timeoutMs, NULL);
 
   if (status == 0)
   {
@@ -983,7 +1003,7 @@ static bool tokenFetch(int timeoutMs)
 
   if ((tokenP == NULL) || (tokenP->type != CorString) || (tokenP->value.s[0] == 0))
     snprintf(error, sizeof(error), "the OAuth2 token endpoint answered %d, %s", status, (status == 200) ? "no access_token" : "no token");
-  else if ((strlen(tokenP->value.s) + 8 > sizeof(oauth.token)) || (strpbrk(tokenP->value.s, "\r\n") != NULL))
+  else if ((strlen(tokenP->value.s) + 8 > sizeof(oP->token)) || (strpbrk(tokenP->value.s, "\r\n") != NULL))
     snprintf(error, sizeof(error), "the OAuth2 token endpoint gave an access_token that is too long, or more than one line");
   else
   {
@@ -1000,9 +1020,9 @@ static bool tokenFetch(int timeoutMs)
     else if ((expiresP != NULL) && (expiresP->type == CorString))
       expires = atol(expiresP->value.s);
 
-    snprintf(oauth.token, sizeof(oauth.token), "Bearer %s", tokenP->value.s);
-    oauth.until = (expires > 0) ? time(NULL) + expires - ((expires / 5 < 30) ? expires / 5 : 30) : 0;
-    oauth.generation++;
+    snprintf(oP->token, sizeof(oP->token), "Bearer %s", tokenP->value.s);
+    oP->until = (expires > 0) ? time(NULL) + expires - ((expires / 5 < 30) ? expires / 5 : 30) : 0;
+    oP->generation++;
     ok = true;
   }
 
@@ -1019,27 +1039,22 @@ static bool tokenFetch(int timeoutMs)
 // tokenGet - the Authorization for a request, and which token it is; fetched when there is none, or it is
 // about to expire. false: no token to be had (why in error)
 //
-static bool tokenGet(char* out, int size, int* generationP, int timeoutMs)
+static bool tokenGet(AasOauth* oP, char* out, int size, int* generationP, int timeoutMs)
 {
   bool ok = true;
 
-  pthread_mutex_lock(&oauth.mutex);
+  pthread_mutex_lock(&oP->mutex);
 
-  if (oauth.on == false)
-  {
-    snprintf(error, sizeof(error), "no OAuth2 token endpoint");
-    ok = false;
-  }
-  else if ((oauth.token[0] == 0) || ((oauth.until != 0) && (time(NULL) >= oauth.until)))
-    ok = tokenFetch(timeoutMs);
+  if ((oP->token[0] == 0) || ((oP->until != 0) && (time(NULL) >= oP->until)))
+    ok = tokenFetch(oP, timeoutMs);
 
   if (ok == true)
   {
-    snprintf(out, size, "%s", oauth.token);
-    *generationP = oauth.generation;
+    snprintf(out, size, "%s", oP->token);
+    *generationP = oP->generation;
   }
 
-  pthread_mutex_unlock(&oauth.mutex);
+  pthread_mutex_unlock(&oP->mutex);
   return ok;
 }
 
@@ -1049,14 +1064,14 @@ static bool tokenGet(char* out, int size, int* generationP, int timeoutMs)
 //
 // tokenDrop - a request with token 'generation' answered 401: that token no longer used (a newer one stays)
 //
-static void tokenDrop(int generation)
+static void tokenDrop(AasOauth* oP, int generation)
 {
-  pthread_mutex_lock(&oauth.mutex);
+  pthread_mutex_lock(&oP->mutex);
 
-  if (oauth.generation == generation)
-    oauth.token[0] = 0;
+  if (oP->generation == generation)
+    oP->token[0] = 0;
 
-  pthread_mutex_unlock(&oauth.mutex);
+  pthread_mutex_unlock(&oP->mutex);
 }
 
 
@@ -1071,13 +1086,13 @@ int aasRequest(AasTarget* tP, const char* method, const char* path, const char* 
 
   for (int attempt = 0; attempt < 2; attempt++)
   {
-    char        bearer[sizeof(oauth.token)];
+    char        bearer[4096];                       // as AasOauth.token
     int         generation    = 0;
     const char* authorization = tP->authorization;
 
-    if (tP->oauth2 == true)
+    if (tP->oauthP != NULL)
     {
-      if (tokenGet(bearer, sizeof(bearer), &generation, timeoutMs) == false)
+      if (tokenGet(tP->oauthP, bearer, sizeof(bearer), &generation, timeoutMs) == false)
         return 0;
 
       authorization = bearer;
@@ -1093,11 +1108,11 @@ int aasRequest(AasTarget* tP, const char* method, const char* path, const char* 
     //
     // 401 with the token: it is no longer taken (revoked, expired early) - a new one, the request once more
     //
-    if ((status == 401) && (tP->oauth2 == true) && (attempt == 0))
+    if ((status == 401) && (tP->oauthP != NULL) && (attempt == 0))
     {
       free(bP->buf);
       free(bP);
-      tokenDrop(generation);
+      tokenDrop(tP->oauthP, generation);
       continue;
     }
 

@@ -31,34 +31,47 @@
 #include "corBridge/BridgeBroker.h"                   // BridgeBroker
 #include "corBridge/BridgeDriver.h"                   // BridgeDirection
 
-#include "aasHttp.h"                                  // AasTarget
+#include "aasHttp.h"                                  // AasTarget, AasTargets, AasTls
 
 
 
 // -----------------------------------------------------------------------------
 //
-// aasBridgeOpen - the threads started: the poller's, the writer's and the invoker's. target is copied;
-// registryP (NULL: none) is where a shell is looked up (aasTargetOf's, not owned); authorization and the TLS
-// settings are kept for an Operation's own target (its credentials only on target's server)
+// AasConn - one Bridge's: its server, its threads, its AssetChannels (aasBridgeOpen). The plugin's own Bridge (the
+// --bridgeConfig file's) has one, and so has each Bridge made over the broker's API (bridge ABI 17)
 //
-extern int aasBridgeOpen(const AasTarget* targetP, AasTarget* registryP, const char* authorization, const AasTls* tlsP, const BridgeBroker* brokerP);
+typedef struct AasConn AasConn;
 
 
 
 // -----------------------------------------------------------------------------
 //
-// aasSubmodelChanged - an event about submodel id (aasPush): each AssetChannel with a leaf of it read at once;
-// how many
+// aasBridgeOpen - a Bridge's connection, its threads started: the poller's, the writer's and the invoker's. name:
+// the Bridge's alias, the bridgeName of what it tells the broker; tag: its log lines' prefix. target is copied
+// (its TLS context taken over); targetsP (its targets, aasTargetOf) and registryP (NULL: none - where a shell is
+// looked up) are not owned; authorization and the TLS settings are kept for an Operation's own target (its
+// credentials only on target's server). NULL: the threads could not be started (target then released)
 //
-extern int aasSubmodelChanged(const char* id);
+extern AasConn* aasBridgeOpen(const char* name, const char* tag, AasTarget* targetP, AasTargets* targetsP, AasTarget* registryP, const char* authorization, const AasTls* tlsP, const BridgeBroker* brokerP);
 
 
 
 // -----------------------------------------------------------------------------
 //
-// aasBridgeClose - the threads stopped and joined: none calls the broker after it returns
+// aasSubmodelChanged - an event about submodel id (aasPush): each AssetChannel of cnP with a leaf of it read at
+// once; how many
 //
-extern void aasBridgeClose(void);
+extern int aasSubmodelChanged(AasConn* cnP, const char* id);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasBridgeClose - the threads stopped and joined (after the read, the write and the invocation in hand), cnP gone:
+// none calls the broker after it returns (NULL: nothing). The writes still queued are dropped; each invocation still
+// queued ends failed, why its reason - why NULL (the plugin's close): dropped too
+//
+extern void aasBridgeClose(AasConn* cnP, const char* why);
 
 
 
@@ -66,8 +79,8 @@ extern void aasBridgeClose(void);
 //
 // aasEndpointAdd / Del - an AssetChannel's endpoint: a shell's or a submodel's id, read every pollMs
 //
-extern int aasEndpointAdd(const char* root, BridgeDirection direction, int64_t pollMs);
-extern int aasEndpointDel(const char* root);
+extern int aasEndpointAdd(AasConn* cnP, const char* root, BridgeDirection direction, int64_t pollMs);
+extern int aasEndpointDel(AasConn* cnP, const char* root);
 
 
 
@@ -77,7 +90,7 @@ extern int aasEndpointDel(const char* root);
 // fit the element), BRIDGE_UNSUPPORTED (an element that is not written back), BRIDGE_NOT_FOUND (no leaf of a
 // write-back channel's model has the id), BRIDGE_ERR (the server has never answered, the queue is full)
 //
-extern int aasPublish(const char* nodeId, const char* json);
+extern int aasPublish(AasConn* cnP, const char* nodeId, const char* json);
 
 
 
@@ -85,16 +98,33 @@ extern int aasPublish(const char* nodeId, const char* json);
 //
 // aasPayloadCheck - BridgeDriver.payloadCheck: does a client's value fit the leaf's valueType?
 //
-extern int aasPayloadCheck(const char* endpoint, const char* attribute, const char* json, char* reasonBuf, int reasonBufLen);
+extern int aasPayloadCheck(AasConn* cnP, const char* endpoint, const char* attribute, const char* json, char* reasonBuf, int reasonBufLen);
 
 
 
 // -----------------------------------------------------------------------------
 //
-// aasServiceExecute - BridgeDriver.serviceExecute: an Operation invoked, queued; the outcome reported by
-// serviceUpdateIn
+// aasServes - is httpUrl ("http[s]://<host>[:<port>]/...") on cnP's server: the same scheme, host and port, and
+// under its base path? The base path's length (the longest one is the Bridge's that serves it); -1: no
 //
-extern int aasServiceExecute(const char* url, const char* executionId, const char* inputJson);
+extern int aasServes(AasConn* cnP, const char* httpUrl);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasSameServer - the same server.url (scheme, host, port and base path)?
+//
+extern bool aasSameServer(AasConn* aP, AasConn* bP);
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasServiceExecute - BridgeDriver.serviceExecute: an Operation invoked by cnP's invoker, queued; the outcome
+// reported by serviceUpdateIn
+//
+extern int aasServiceExecute(AasConn* cnP, const char* url, const char* executionId, const char* inputJson);
 
 
 
@@ -103,6 +133,6 @@ extern int aasServiceExecute(const char* url, const char* executionId, const cha
 // aasInventory - BridgeDriver.inventory: from NULL, the server's shells and submodels; from an id, that
 // shell's (or submodel's) model as the node tree
 //
-extern int aasInventory(const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen);
+extern int aasInventory(AasConn* cnP, const char* from, int depth, int timeoutMs, char** jsonP, char* errBuf, int errBufLen);
 
 #endif  // AAS_BRIDGE_H_

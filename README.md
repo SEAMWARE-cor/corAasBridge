@@ -38,7 +38,7 @@ nor is a Property without a value.
 A leaf's id is `<submodel id>#<idShortPath>` (`AddressInformation.Street`, `Markings[0]`).
 
 **The model read again** every `pollInterval` (`channelInfo`, an ISO 8601 duration - `PT5S`, `PT0.5S`; 10 s
-by default, 0.1 s at the least), one channel at a time: a value that changed is handed over as
+by default, 0.1 s at the least, a year at the most), one channel at a time: a value that changed is handed over as
 `{ "values": [ ... ] }`, its `sourceTime` (the attribute's `observedAt`) the time of the read; a change of
 the structure (an element added or removed, a submodel gone) hands the model over again - what the model
 no longer has is left alone in the broker. A server that does not answer, or has no such shell, makes the
@@ -77,10 +77,11 @@ form:
   of items changes, answers 204 and keeps the items it had. A PUT of the element is taken by both.
 - A File, a Blob and the shell's assetInformation are not written back: 422.
 - The write is queued and the client answered at once; a writer thread sends the writes one at a time. Up
-  to 256 wait; a full queue is refused (503), as is a write before the server has ever answered.
+  to 256 wait; a full queue is refused (503).
 - A write the server refuses (400, unreachable) is logged, and the element is read back at once: the
   entity shows what the server has, not what was asked of it.
-- The server's next read of a written value is no change: a write is not handed back in.
+- The server's next read of a written value is no change: a write is not handed back in - unless a read handed
+  the element's older value over while the write was on its way: then the element is read, and handed over, again.
 
 ## Operations - Service Execution
 
@@ -240,7 +241,20 @@ OAuth2 token and its own MQTT client. Its `bridgeOptions` is the file's `aas` me
 
 ## Build and test
 
-    make && make test          # libssl-dev; the tests run python3 and the openssl tool
+    make                 # libssl-dev, libmosquitto-dev
+    make unit            # the unit tests: no broker, no AAS server - test/unitTests/, one file per source file
+    make unit-san        # ... under the address and undefined-behaviour sanitizers
+    make unit-valgrind   # ... under valgrind
+    make test            # the functional tests: a broker with this plugin, and AAS servers; python3 and the openssl tool
+    make coverage        # both, and the lines of each source file that they ran
+
+The unit tests register and drive the plugin as the broker does, with corBridge's `bridgeTestBroker` on the
+broker's side and an AAS server of their own (`test/unitTests/aasTest.c`): http and https, each answer byte by byte
+as the test wants it - cut short, chunked, none at all. They hold every kind of element and value, an event or a
+write in the middle of a read, tokens by a clock the test sets, both servers' push topics, no memory. What does not
+happen by itself is a mock (`test/unitTests/mocks.h`).
+
+The functional tests are `make test`:
 
 `aas_basyx` runs against a real AAS server, Eclipse BaSyx's AAS environment (2.0.0-milestone-16): corTest's
 `-basyx` - an image the test starts in docker (the default when docker answers), the URL of one running (CI's

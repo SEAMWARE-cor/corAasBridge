@@ -37,6 +37,7 @@
 // A leaf's and a collection's "id" is "<submodel id>#<idShortPath>" (Unit.Pressure, Stations[1]): what a
 // value change, a client's write back and a reference name.
 //
+#include <stdint.h>                                   // uint64_t
 #include <stdbool.h>                                  // bool
 
 #include "corAlloc/CorAlloc.h"                        // CorAlloc
@@ -75,6 +76,7 @@ typedef struct AasLeaf
   char*        valueJson;                             // the value, rendered - what a change is told by; NULL: unknown
   CorNode*     valueP;                                // during a read only: the value in the read's tree
   AasTarget*   serverP;                               // the server of its submodel - where it is written (not owned)
+  uint64_t     handedOver;                            // AasConn.sequence when its value was last put in a sample
 } AasLeaf;
 
 

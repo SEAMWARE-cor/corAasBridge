@@ -18,6 +18,7 @@
 //
 // Push - an AAS server's change events over MQTT, opt-in - see header.
 //
+#include <pthread.h>                                  // pthread_setcancelstate
 #include <stdbool.h>                                  // bool
 #include <stdio.h>                                    // snprintf
 #include <stdlib.h>                                   // malloc, free, strtol
@@ -78,24 +79,48 @@ static void onLog(struct mosquitto* mosqP, void* userData, int level, const char
 
 // -----------------------------------------------------------------------------
 //
+// callbackEnter / callbackLeave - around what runs on libmosquitto's thread
+//
+// aasPushStop has the thread cancelled (it may be in a connect that takes its time). Cancelled inside a callback - each
+// log line is a cancellation point - it would keep the log's mutex, or the connection's, and the broker would hang on it
+//
+static int callbackEnter(void)
+{
+  int state;
+
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &state);
+  return state;
+}
+
+static void callbackLeave(int state)
+{
+  pthread_setcancelstate(state, NULL);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // onConnect - subscribed again on every connection: Eclipse BaSyx's and FA³ST's topics
 //
 static void onConnect(struct mosquitto* mosqP, void* userData, int rc)
 {
-  AasPush* pP = (AasPush*) userData;
+  AasPush* pP    = (AasPush*) userData;
+  int      state = callbackEnter();
 
   if (rc != 0)
-  {
     COR_W("%s: push: the MQTT broker %s:%d refused the connection: %s", pP->tag, pP->host, pP->port, mosquitto_connack_string(rc));
-    return;
+  else
+  {
+    mosquitto_subscribe(mosqP, NULL, "sm-repository/+/submodels/#", 0);   // BaSyx (its mqtt feature)
+    mosquitto_subscribe(mosqP, NULL, "events/+", 0);                      // FA³ST (MessageBusMqtt, topicPrefix "events/")
+
+    COR_I("%s: push: connected to the MQTT broker %s:%d", pP->tag, pP->host, pP->port);
+    pP->lost      = false;
+    pP->connected = true;
   }
 
-  mosquitto_subscribe(mosqP, NULL, "sm-repository/+/submodels/#", 0);   // BaSyx (its mqtt feature)
-  mosquitto_subscribe(mosqP, NULL, "events/+", 0);                      // FA³ST (MessageBusMqtt, topicPrefix "events/")
-
-  COR_I("%s: push: connected to the MQTT broker %s:%d", pP->tag, pP->host, pP->port);
-  pP->lost      = false;
-  pP->connected = true;
+  callbackLeave(state);
 }
 
 
@@ -128,10 +153,14 @@ static void connectionGone(AasPush* pP, int rc)
 //
 static void onDisconnect(struct mosquitto* mosqP, void* userData, int rc)
 {
+  int state = callbackEnter();
+
   (void) mosqP;
 
   if (rc != 0)
     connectionGone((AasPush*) userData, rc);
+
+  callbackLeave(state);
 }
 
 
@@ -197,19 +226,15 @@ static bool payloadSubmodel(const struct mosquitto_message* msgP, char* idBuf, i
 
 // -----------------------------------------------------------------------------
 //
-// onMessage - an event: the submodel it is about read at once
+// eventIn - an event: the submodel it is about read at once
 //
 //   BaSyx   sm-repository/<repo>/submodels/<id, base64url>/submodelElements/<idShortPath>/[value/]updated, ...:
 //           the id from the topic; sm-repository/<repo>/submodels/{created,updated}: from the payload
 //   FA³ST   events/<Event>Message - a change (ValueChange, Element{Create,Update,Delete}), not a read: from the
 //           payload, the element's Submodel key
 //
-static void onMessage(struct mosquitto* mosqP, void* userData, const struct mosquitto_message* msgP)
+static void eventIn(AasPush* pP, const struct mosquitto_message* msgP)
 {
-  AasPush* pP = (AasPush*) userData;
-
-  (void) mosqP;
-
   const char* topic = msgP->topic;
   char        id[2048];
   bool        found = false;
@@ -257,6 +282,22 @@ static void onMessage(struct mosquitto* mosqP, void* userData, const struct mosq
   int endpoints = aasSubmodelChanged(pP->connP, id);
 
   COR_V("%s: push: %s - submodel '%s', %d AssetChannel(s) read now", pP->tag, topic, id, endpoints);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// onMessage -
+//
+static void onMessage(struct mosquitto* mosqP, void* userData, const struct mosquitto_message* msgP)
+{
+  int state = callbackEnter();
+
+  (void) mosqP;
+
+  eventIn((AasPush*) userData, msgP);
+  callbackLeave(state);
 }
 
 

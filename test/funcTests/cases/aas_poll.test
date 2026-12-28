@@ -181,7 +181,7 @@ rm -f "${AAS_TEST_DIR:?}/bridges.json"
 =================================================================================
 https://acme.example/ids/aas/press-17 available - in valuesIn=3 valuesOut=-
 https://acme.example/ids/aas/press-18 available - in valuesIn=0 valuesOut=-
-urn:badPoll dormant channelInfo pollInterval is an ISO 8601 duration of at least 0.1 s - PT5S, PT0.5S, PT1M in valuesIn=0 valuesOut=-
+urn:badPoll dormant channelInfo pollInterval is an ISO 8601 duration of at least 0.1 s and at most a year - PT5S, PT0.5S, PT1M in valuesIn=0 valuesOut=-
 urn:nothing dormant the server has no shell and no submodel 'urn:nothing' in valuesIn=0 valuesOut=-
 
 

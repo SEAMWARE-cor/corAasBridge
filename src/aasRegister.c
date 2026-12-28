@@ -26,6 +26,7 @@
 // written attribute is the element's new $value. An Operation is a service the bridge executes
 // (aas+http[s]://...). A Channel or a DataChannel is refused - this bridge carries AssetChannels only.
 //
+#include <ctype.h>                                    // isdigit
 #include <pthread.h>                                  // pthread_rwlock_*
 #include <stdbool.h>                                  // bool
 #include <stdint.h>                                   // int64_t
@@ -55,9 +56,19 @@
 //
 // POLL_MS_DEFAULT - a model read again every 10 s, unless the channel's pollInterval says otherwise
 // POLL_MS_MIN     - and never more often than every 100 ms
+// POLL_MS_MAX     - nor less often than once a year
 //
 #define POLL_MS_DEFAULT  10000
 #define POLL_MS_MIN      100
+#define POLL_MS_MAX      (366 * 24 * 3600 * 1000LL)
+
+
+
+//
+// NO_MEMORY, NO_START - why a link cannot be made that is not its configuration's fault
+//
+#define NO_MEMORY        "out of memory"
+#define NO_START         "the plugin's threads could not be started, or out of memory"
 
 
 
@@ -209,7 +220,7 @@ static AasLink* linkOpen(const char* name, const char* tag, CorNode* aasP, char*
   whyBuf[0] = 0;
 
   if ((lP == NULL) || ((lP->targetsP = aasTargetsCreate()) == NULL))
-    why = "out of memory";
+    why = NO_MEMORY;
   else if ((serverP == NULL) || (serverP->type != CorObject))
     why = "server - { \"url\": \"http[s]://<host>[:<port>][/<base path>]\" }, where the AAS API is";
   else
@@ -258,7 +269,9 @@ static AasLink* linkOpen(const char* name, const char* tag, CorNode* aasP, char*
     {
       target.oauthP = lP->oauthP;
       targetUp      = true;
-      aasTargetsHome(lP->targetsP, &target, &tls);
+
+      if (aasTargetsHome(lP->targetsP, &target, &tls) == false)
+        why = NO_MEMORY;
     }
 
     CorNode* registryNodeP = corTreeLookup(aasP, "registry");
@@ -293,7 +306,14 @@ static AasLink* linkOpen(const char* name, const char* tag, CorNode* aasP, char*
       if (registryUrl == NULL)
         why = "registry - { \"url\": \"http[s]://<host>[:<port>][/<base path>]\" }, where the AAS registry is";
       else if ((registryP = aasTargetOf(lP->targetsP, registryUrl, whyBuf, whyLen)) == NULL)
+      {
+        char reason[500];
+
+        snprintf(reason, sizeof(reason), "%s", whyBuf);
+        if (strcmp(reason, NO_MEMORY) != 0)
+          snprintf(whyBuf, whyLen, "registry.url - %s", reason);
         why = whyBuf;
+      }
     }
   }
 
@@ -302,7 +322,7 @@ static AasLink* linkOpen(const char* name, const char* tag, CorNode* aasP, char*
     targetUp = false;                                 // the connection's now, released with it
 
     if ((lP->connP = aasBridgeOpen(name, tag, &target, lP->targetsP, registryP, auth, &tls, hostP)) == NULL)
-      why = "the plugin's threads could not be started";
+      why = NO_START;
     else if ((push.url != NULL) && ((lP->pushP = aasPushStart(&push, lP->connP, tag, whyBuf, whyLen)) == NULL))
       why = whyBuf;
   }
@@ -351,7 +371,12 @@ static int aasInit(const char* configFile, const BridgeBroker* brokerP)
     aasP = (rootP != NULL) ? corTreeLookup(rootP, "aas") : NULL;
   }
 
-  if ((aasP != NULL) && (aasP->type == CorObject) && (corTreeLookup(aasP, "server") != NULL))
+  if ((text == NULL) && (configFile != NULL))
+  {
+    COR_E("aas: the bridge configuration, '%s', cannot be read", configFile);
+    r = BRIDGE_ERR;
+  }
+  else if ((aasP != NULL) && (aasP->type == CorObject) && (corTreeLookup(aasP, "server") != NULL))
   {
     if ((fileLink = linkOpen("aas", "aas", aasP, why, sizeof(why))) == NULL)
     {
@@ -420,9 +445,9 @@ static int64_t durationMs(const char* s)
   for (s = &s[2]; *s != 0; )
   {
     char*  end;
-    double n = strtod(s, &end);
+    double n = (isdigit((unsigned char) *s) != 0) ? strtod(s, &end) : -1;   // no sign, no "inf", no "nan"
 
-    if ((end == s) || (n < 0))
+    if (n < 0)
       return -1;
 
     char unit = *end;
@@ -437,7 +462,7 @@ static int64_t durationMs(const char* s)
     s    = end + 1;
   }
 
-  return (int64_t) ms;
+  return (ms <= POLL_MS_MAX) ? (int64_t) ms : -1;
 }
 
 
@@ -445,7 +470,7 @@ static int64_t durationMs(const char* s)
 // -----------------------------------------------------------------------------
 //
 // pollOf - the channel's pollInterval, from channelInfo - JSON text, [ { "key", "value" } ], or NULL. A key
-// this bridge does not take is refused (*whyP)
+// this bridge does not take is refused (-1, *whyP); 0: out of memory
 //
 static int64_t pollOf(const char* info, const char** whyP)
 {
@@ -457,19 +482,13 @@ static int64_t pollOf(const char* info, const char** whyP)
   char     buf[4096];
   int64_t  pollMs = POLL_MS_DEFAULT;
 
-  corAllocBufferInit(&ka, buf, sizeof(buf), 8 * 1024, NULL, "aas channelInfo");
-  corJsonCreate(&cj, &ka);
-
-  int   len  = strlen(info);
-  char* copy = malloc(len + 1);
+  char*    copy   = strdup(info);
 
   if (copy == NULL)
-  {
-    *whyP = "out of memory";
-    return -1;
-  }
+    return 0;
 
-  memcpy(copy, info, len + 1);
+  corAllocBufferInit(&ka, buf, sizeof(buf), 8 * 1024, NULL, "aas channelInfo");
+  corJsonCreate(&cj, &ka);
 
   CorNode* listP = corJsonParse(&cj, copy);
 
@@ -484,7 +503,7 @@ static int64_t pollOf(const char* info, const char** whyP)
 
       if (pollMs < POLL_MS_MIN)
       {
-        *whyP  = "channelInfo pollInterval is an ISO 8601 duration of at least 0.1 s - PT5S, PT0.5S, PT1M";
+        *whyP  = "channelInfo pollInterval is an ISO 8601 duration of at least 0.1 s and at most a year - PT5S, PT0.5S, PT1M";
         pollMs = -1;
         break;
       }
@@ -553,7 +572,12 @@ static int linkChannelAdd(AasLink* linkP, const char* bridgeName, const char* en
     return BRIDGE_BAD_INPUT;
   }
 
-  return aasEndpointAdd(linkP->connP, endpoint, direction, pollMs);
+  int r = (pollMs > 0) ? aasEndpointAdd(linkP->connP, endpoint, direction, pollMs) : BRIDGE_ERR;
+
+  if (r != BRIDGE_OK)
+    refused(bridgeName, endpoint, (r == BRIDGE_ERR) ? "out of memory" : "the channel has no endpoint - a shell's id, or a submodel's");
+
+  return r;
 }
 
 
@@ -672,14 +696,18 @@ static int aasServiceExecuteOut(const char* url, const char* executionId, const 
 // -----------------------------------------------------------------------------
 //
 // optionsLink - a Bridge's bridgeOptions (bridgeAdd, bridgeUpdate) are the file's "aas" member without its "ngsild":
-// { "server", "registry", "push" }. The link made from it; NULL with why
+// { "server", "registry", "push" }. The link made from it; NULL with why, and in *rP whether it is the options
+// (BRIDGE_BAD_INPUT) or this plugin that cannot (BRIDGE_ERR)
 //
-static AasLink* optionsLink(const char* alias, const char* configJson, char* errBuf, int errBufLen)
+static AasLink* optionsLink(const char* alias, const char* configJson, int* rP, char* errBuf, int errBufLen)
 {
   char* text = strdup(configJson);
 
+  *rP = BRIDGE_BAD_INPUT;
+
   if (text == NULL)
   {
+    *rP = BRIDGE_ERR;
     snprintf(errBuf, errBufLen, "out of memory");
     return NULL;
   }
@@ -713,10 +741,15 @@ static AasLink* optionsLink(const char* alias, const char* configJson, char* err
     snprintf(errBuf, errBufLen, "bridgeOptions.%.100s - the aas bridge takes server, registry and push", badP->name);
   else if ((lP = linkOpen(alias, tag, rootP, errBuf, errBufLen)) == NULL)
   {
-    char why[600];
+    if ((strcmp(errBuf, NO_MEMORY) == 0) || (strcmp(errBuf, NO_START) == 0))
+      *rP = BRIDGE_ERR;
+    else
+    {
+      char why[600];
 
-    snprintf(why, sizeof(why), "%s", errBuf);
-    snprintf(errBuf, errBufLen, "bridgeOptions.%s", why);
+      snprintf(why, sizeof(why), "%s", errBuf);
+      snprintf(errBuf, errBufLen, "bridgeOptions.%s", why);
+    }
   }
 
   corAllocBufferReset(&ka, false);
@@ -754,6 +787,7 @@ static const char* serverTaken(AasLink* lP, AasBridge* selfP)
 static int aasBridgeAdd(const char* alias, const char* configJson, void** instancePP, char* errBuf, int errBufLen)
 {
   AasBridge* abP = (AasBridge*) calloc(1, sizeof(AasBridge));
+  int        r;
 
   if ((abP == NULL) || ((abP->alias = strdup(alias)) == NULL))
   {
@@ -762,11 +796,11 @@ static int aasBridgeAdd(const char* alias, const char* configJson, void** instan
     return BRIDGE_ERR;
   }
 
-  if ((abP->linkP = optionsLink(alias, configJson, errBuf, errBufLen)) == NULL)
+  if ((abP->linkP = optionsLink(alias, configJson, &r, errBuf, errBufLen)) == NULL)
   {
     free(abP->alias);
     free(abP);
-    return BRIDGE_BAD_INPUT;
+    return r;
   }
 
   pthread_rwlock_wrlock(&bridgeLock);
@@ -805,10 +839,11 @@ static int aasBridgeAdd(const char* alias, const char* configJson, void** instan
 static int aasBridgeUpdate(void* instanceP, const char* configJson, char* errBuf, int errBufLen)
 {
   AasBridge* abP   = (AasBridge*) instanceP;
-  AasLink*   linkP = optionsLink(abP->alias, configJson, errBuf, errBufLen);
+  int        r;
+  AasLink*   linkP = optionsLink(abP->alias, configJson, &r, errBuf, errBufLen);
 
   if (linkP == NULL)
-    return BRIDGE_BAD_INPUT;
+    return r;
 
   pthread_rwlock_wrlock(&bridgeLock);
 

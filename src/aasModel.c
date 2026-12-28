@@ -287,7 +287,7 @@ CorNode* aasTypedValue(CorAlloc* kaP, const char* name, const char* valueType, c
 
     if ((*end == 0) && (errno == 0) && (isfinite(d)))
     {
-      if ((d == (double) (long long) d) && (d > -9e15) && (d < 9e15))
+      if ((d > -9e15) && (d < 9e15) && (d == (double) (long long) d))
         return corTreeInteger(kaP, name, (long long) d);    // 212 as 212, not 212.0 - JSON has one number type
       return corTreeFloat(kaP, name, d);
     }
@@ -318,7 +318,14 @@ char* aasValueText(CorNode* valueP)
   case CorString:   return strdup(valueP->value.s);
   case CorBoolean:  return strdup((valueP->value.b == true) ? "true" : "false");
   case CorInt:      snprintf(buf, sizeof(buf), "%lld", valueP->value.i); return strdup(buf);
-  case CorFloat:    snprintf(buf, sizeof(buf), "%.17g", valueP->value.f); return strdup(buf);
+  case CorFloat:
+    for (int digits = 15; digits <= 17; digits++)     // the shortest that reads back as the same double: 0.1, not 0.10000000000000001
+    {
+      snprintf(buf, sizeof(buf), "%.*g", digits, valueP->value.f);
+      if (strtod(buf, NULL) == valueP->value.f)
+        break;
+    }
+    return strdup(buf);
   default:          return NULL;
   }
 }
@@ -573,7 +580,7 @@ char* aasValueAsRead(CorAlloc* kaP, AasLeafKind kind, const char* valueType, Cor
 //
 // leafAdd - a leaf of the read
 //
-static bool leafAdd(Walk* wP, const char* id, const char* path, const char* valueType, AasLeafKind kind, CorNode* valueP)
+static void leafAdd(Walk* wP, const char* id, const char* path, const char* valueType, AasLeafKind kind, CorNode* valueP)
 {
   AasRead* rP = wP->rP;
 
@@ -585,7 +592,7 @@ static bool leafAdd(Walk* wP, const char* id, const char* path, const char* valu
     if (v == NULL)
     {
       wP->oom = true;
-      return false;
+      return;
     }
 
     rP->leafV   = v;
@@ -604,15 +611,15 @@ static bool leafAdd(Walk* wP, const char* id, const char* path, const char* valu
   leafP->valueP     = valueP;
   leafP->valueJson  = aasRender(valueP);
 
-  if ((leafP->id == NULL) || (leafP->valueJson == NULL))
+  if ((leafP->id == NULL) || (leafP->valueJson == NULL) || ((wP->submodelId != NULL) && (leafP->submodelId == NULL)) ||
+      ((path != NULL) && (leafP->path == NULL)) || ((valueType != NULL) && (leafP->valueType == NULL)))
   {
     aasLeafFree(leafP);
     wP->oom = true;
-    return false;
+    return;
   }
 
   rP->leaves++;
-  return true;
 }
 
 
@@ -762,16 +769,20 @@ static void referenceAdd(CorAlloc* kaP, CorNode* nodeP, const char* type, const 
 //
 static char* pathJoin(CorAlloc* kaP, const char* parent, const char* idShort, int index)
 {
-  char buf[2048];
+  int   len  = ((parent != NULL) ? strlen(parent) : 0) + ((idShort != NULL) ? strlen(idShort) : 0) + 16;
+  char* path = corAlloc(kaP, len);
+
+  if (path == NULL)
+    return NULL;
 
   if (index >= 0)
-    snprintf(buf, sizeof(buf), "%s[%d]", parent, index);
+    snprintf(path, len, "%s[%d]", parent, index);
   else if (parent != NULL)
-    snprintf(buf, sizeof(buf), "%s.%s", parent, idShort);
+    snprintf(path, len, "%s.%s", parent, idShort);
   else
-    snprintf(buf, sizeof(buf), "%s", idShort);
+    snprintf(path, len, "%s", idShort);
 
-  return corAllocStrdup(kaP, buf);
+  return path;
 }
 
 
@@ -795,43 +806,30 @@ static char* leafId(Walk* wP, const char* path)
 
 // -----------------------------------------------------------------------------
 //
-// attachmentUrl - where the API serves a File's or a Blob's content
+// elementUrl - "<prefix>http[s]://<host>:<port><base path>/submodels/<id, base64url>/submodel-elements/<idShortPath><suffix>"
 //
-static char* attachmentUrl(Walk* wP, const char* path)
+//   ""     "/attachment"   where the API serves a File's or a Blob's content
+//   "aas+" ""              where the bridge invokes an Operation: its Service Registration's endpoint
+//
+static char* elementUrl(Walk* wP, const char* prefix, const char* path, const char* suffix)
 {
   char* pathEnc = aasPathEncode(path);
-  char  buf[4096];
 
   if (pathEnc == NULL)
+  {
+    wP->oom = true;
     return NULL;
+  }
 
-  snprintf(buf, sizeof(buf), "%s://%s:%d%s/submodels/%s/submodel-elements/%s/attachment",
-           (wP->tP->tls == true) ? "https" : "http", wP->tP->host, wP->tP->port, wP->tP->basePath, wP->submodelB64, pathEnc);
+  int   len = strlen(wP->tP->host) + strlen(wP->tP->basePath) + strlen(wP->submodelB64) + strlen(pathEnc) + 80;
+  char* url = corAlloc(wP->kaP, len);
+
+  if (url != NULL)
+    snprintf(url, len, "%s%s://%s:%d%s/submodels/%s/submodel-elements/%s%s",
+             prefix, (wP->tP->tls == true) ? "https" : "http", wP->tP->host, wP->tP->port, wP->tP->basePath, wP->submodelB64, pathEnc, suffix);
   free(pathEnc);
 
-  return corAllocStrdup(wP->kaP, buf);
-}
-
-
-
-// -----------------------------------------------------------------------------
-//
-// operationEndpoint - where the bridge invokes an Operation: its Service Registration's endpoint
-// (aas+http[s]://<host>:<port><base path>/submodels/<id, base64url>/submodel-elements/<idShortPath>)
-//
-static char* operationEndpoint(Walk* wP, const char* path)
-{
-  char* pathEnc = aasPathEncode(path);
-  char  buf[4096];
-
-  if (pathEnc == NULL)
-    return NULL;
-
-  snprintf(buf, sizeof(buf), "aas+%s://%s:%d%s/submodels/%s/submodel-elements/%s",
-           (wP->tP->tls == true) ? "https" : "http", wP->tP->host, wP->tP->port, wP->tP->basePath, wP->submodelB64, pathEnc);
-  free(pathEnc);
-
-  return corAllocStrdup(wP->kaP, buf);
+  return url;
 }
 
 
@@ -1136,7 +1134,7 @@ static void elementAdd(Walk* wP, CorNode* parentP, CorNode* elementP, const char
     // attachment URL - where its content is read
     //
     bool        url   = (value != NULL) && ((strncmp(value, "http://", 7) == 0) || (strncmp(value, "https://", 8) == 0));
-    char*       text  = ((url == true) && (strcmp(modelType, "File") == 0)) ? (char*) value : attachmentUrl(wP, path);
+    char*       text  = ((url == true) && (strcmp(modelType, "File") == 0)) ? (char*) value : elementUrl(wP, "", path, "/attachment");
     char*       id    = leafId(wP, path);
 
     if (text == NULL)
@@ -1202,7 +1200,7 @@ static void elementAdd(Walk* wP, CorNode* parentP, CorNode* elementP, const char
     corTreeChildAdd(opP, corTreeString(kaP, "id",   leafId(wP, path)));
     corTreeChildAdd(opP, corTreeString(kaP, "name", (char*) idShort));
 
-    char* endpoint = operationEndpoint(wP, path);
+    char* endpoint = elementUrl(wP, "aas+", path, "");
     if (endpoint != NULL)
       corTreeChildAdd(opP, corTreeString(kaP, "endpoint", endpoint));
 

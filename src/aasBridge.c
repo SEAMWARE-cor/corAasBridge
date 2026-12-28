@@ -61,6 +61,14 @@
 
 
 
+//
+// READING - Endpoint.nextPoll during a read: whoever wants another one after it (an event, a write refused) sets it
+//           to 0, and the read's end leaves that as it is
+//
+#define READING       INT64_MAX
+
+
+
 // -----------------------------------------------------------------------------
 //
 // Endpoint - an AssetChannel's model root, and what its last read found
@@ -70,7 +78,7 @@ typedef struct Endpoint
   char*            root;
   BridgeDirection  direction;
   int64_t          pollMs;
-  int64_t          nextPoll;                          // monotonic ms; 0: at once
+  int64_t          nextPoll;                          // monotonic ms; 0: at once; READING: a read is on its way
   char*            skeleton;                          // the last model handed over; NULL: none yet
   AasLeaf*         leafV;                             // its leaves, their last values
   int              leaves;
@@ -93,6 +101,7 @@ typedef struct Job
   char*         body;
   char*         bodyText;                             // the body, numbers and booleans as strings (NULL: none)
   char*         echo;                                 // the value as the next read renders it
+  uint64_t      sequence;                             // AasConn.sequence when it was queued
   bool          list;                                 // a list: path the element's, written by a PUT of the element
   AasTarget*    serverP;                              // a write's: the server of the leaf's submodel (not owned)
   AasTarget     target;                               // an invocation's - its own TLS context
@@ -132,7 +141,6 @@ struct AasConn
   AasTls               tls;                           // for an Operation's target - its strings strdup'd
   const BridgeBroker*  brokerP;
   volatile bool        stop;
-  volatile bool        answered;                      // the server has answered, once: a write can go out
   bool                 valuesAsText;                  // the server takes ValueOnly numbers and booleans as strings only (writer thread)
   bool                 threads;
   pthread_t            pollThread;
@@ -144,6 +152,7 @@ struct AasConn
   int                  endpoints;
   Queue                writes;
   Queue                invocations;
+  uint64_t             sequence;                      // of the writes queued and the samples made: which was first
 };
 
 
@@ -285,6 +294,19 @@ static void endpointFree(Endpoint* epP)
 
 // -----------------------------------------------------------------------------
 //
+// endpointForget - what was handed over last did not get there: the next read hands the model over, whole. Under
+// the mutex
+//
+static void endpointForget(Endpoint* epP)
+{
+  free(epP->skeleton);
+  epP->skeleton = NULL;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // pollOne - one read of an endpoint's model: handed over as the model, or as the values that changed
 //
 static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
@@ -310,7 +332,8 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
     return;
   }
 
-  epP->nextPoll = nowMs() + epP->pollMs;
+  if (epP->nextPoll == READING)
+    epP->nextPoll = nowMs() + epP->pollMs;
 
   if (status != 200)
   {
@@ -332,8 +355,6 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
     return;
   }
 
-  cnP->answered = true;
-
   bool    wasAvailable = epP->available;
   char*   sample       = NULL;
   char    time[64];
@@ -352,6 +373,12 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
     //
     sample = aasRender(read.sampleP);
 
+    if (sample == NULL)
+    {
+      free(read.skeleton);
+      read.skeleton = NULL;                           // no memory for it: the next read hands it over
+    }
+
     free(epP->skeleton);
     leavesFree(epP->leafV, epP->leaves);
 
@@ -362,8 +389,12 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
     read.leafV    = NULL;
     read.leaves   = 0;
 
+    cnP->sequence++;
     for (int ix = 0; ix < epP->leaves; ix++)
-      epP->leafV[ix].valueP = NULL;
+    {
+      epP->leafV[ix].valueP     = NULL;
+      epP->leafV[ix].handedOver = cnP->sequence;
+    }
 
     COR_V("%s: '%s': the model (%d leaves)", cnP->tag, root, epP->leaves);
   }
@@ -377,13 +408,23 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
     char*    timeKa  = corAllocStrdup(&ka, time);
 
     corTreeChildAdd(sampleP, valuesP);
+    cnP->sequence++;
 
     for (int ix = 0; ix < epP->leaves; ix++)
     {
       AasLeaf* oldP = &epP->leafV[ix];
       AasLeaf* newP = &read.leafV[ix];
 
-      oldP->serverP = newP->serverP;                  // the registry may have moved its submodel
+      //
+      // What the structure does not show: the registry may have moved the submodel, the element have got another
+      // valueType, a Property have become a Range
+      //
+      char* oldType = oldP->valueType;
+
+      oldP->serverP   = newP->serverP;
+      oldP->kind      = newP->kind;
+      oldP->valueType = newP->valueType;
+      newP->valueType = oldType;
 
       if ((oldP->valueJson != NULL) && (strcmp(oldP->valueJson, newP->valueJson) == 0))
         continue;
@@ -396,12 +437,13 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
       corTreeChildAdd(valuesP, itemP);
 
       free(oldP->valueJson);
-      oldP->valueJson = newP->valueJson;
-      newP->valueJson = NULL;
+      oldP->valueJson  = newP->valueJson;
+      oldP->handedOver = cnP->sequence;
+      newP->valueJson  = NULL;
     }
 
-    if (valuesP->value.head != NULL)
-      sample = aasRender(sampleP);
+    if ((valuesP->value.head != NULL) && ((sample = aasRender(sampleP)) == NULL))
+      endpointForget(epP);
   }
 
   pthread_mutex_unlock(&cnP->mutex);
@@ -419,6 +461,18 @@ static void pollOne(AasConn* cnP, const char* root, unsigned int generation)
     COR_V("%s: sample on '%s' (%d): %.300s", cnP->tag, root, r, sample);
     if ((r != BRIDGE_OK) && (r != BRIDGE_NOT_FOUND))
       COR_W("%s: the sample on '%s' was not taken (%d)", cnP->tag, root, r);
+
+    //
+    // Handed over again by the next read, whole: what the broker did not store (BRIDGE_BAD_INPUT: it would be refused
+    // again), and what a client's write crossed - the sample may have put the value from before it in its place, and
+    // the write's echo is no change
+    //
+    pthread_mutex_lock(&cnP->mutex);
+    if (((epP = endpointFind(cnP, root)) != NULL) && ((r == BRIDGE_ERR) || (epP->generation != generation)))
+      endpointForget(epP);
+    if ((epP != NULL) && (epP->generation != generation))
+      epP->nextPoll = 0;
+    pthread_mutex_unlock(&cnP->mutex);
   }
 
   free(sample);
@@ -453,10 +507,10 @@ static void* pollMain(void* arg)
         dueP = cnP->endpointV[ix];
     }
 
-    if (dueP != NULL)
+    if ((dueP != NULL) && ((root = strdup(dueP->root)) != NULL))
     {
-      root       = strdup(dueP->root);
-      generation = dueP->generation;
+      generation     = dueP->generation;
+      dueP->nextPoll = READING;
     }
 
     pthread_mutex_unlock(&cnP->mutex);
@@ -611,7 +665,8 @@ static int listWrite(Job* jP, char** answerP)
     if ((itemP == NULL) || (textP == NULL))
     {
       corAllocBufferReset(&ka, false);
-      return 0;
+      *answerP = strdup("out of memory");
+      return 500;
     }
 
     if (oldP != NULL)
@@ -632,7 +687,10 @@ static int listWrite(Job* jP, char** answerP)
   corAllocBufferReset(&ka, false);
 
   if (body == NULL)
-    return 0;
+  {
+    *answerP = strdup("out of memory");
+    return 500;
+  }
 
   status = aasRequest(jP->serverP, "PUT", jP->path, body, answerP, TIMEOUT_MS);
   free(body);
@@ -699,14 +757,14 @@ static void leafWrite(AasConn* cnP, Job* jP)
   {
     free(leafP->valueJson);
 
-    if (ok == true)
+    if ((ok == true) && (leafP->handedOver < jP->sequence))
     {
-      leafP->valueJson = jP->echo;                    // the server has it: its next read is no change
+      leafP->valueJson = jP->echo;                    // the server has it, and the broker: its next read is no change
       jP->echo         = NULL;
     }
     else
     {
-      leafP->valueJson = NULL;                        // unknown: the next read hands it over, whatever it is
+      leafP->valueJson = NULL;                        // refused, or the value from before it handed over since: the next read hands it over, whatever it is
       epP->nextPoll    = 0;
     }
 
@@ -1119,12 +1177,10 @@ static void connFree(AasConn* cnP)
   free(cnP->endpointV);
 
   if (cnP->authorization  != NULL) free(cnP->authorization);
-  if (cnP->tls.caFile     != NULL) free((char*) cnP->tls.caFile);
-  if (cnP->tls.clientCert != NULL) free((char*) cnP->tls.clientCert);
-  if (cnP->tls.clientKey  != NULL) free((char*) cnP->tls.clientKey);
   if (cnP->name           != NULL) free(cnP->name);
   if (cnP->tag            != NULL) free(cnP->tag);
 
+  aasTlsRelease(&cnP->tls);
   aasTargetRelease(&cnP->target);
   pthread_mutex_destroy(&cnP->mutex);
   pthread_cond_destroy(&cnP->writes.cond);
@@ -1173,11 +1229,8 @@ AasConn* aasBridgeOpen(const char* name, const char* tag, AasTarget* targetP, Aa
   cnP->brokerP         = brokerP;
   cnP->name            = strdup(name);
   cnP->tag             = strdup(tag);
-  cnP->authorization   = (authorization   != NULL) ? strdup(authorization)   : NULL;
-  cnP->tls.caFile      = (tlsP->caFile     != NULL) ? strdup(tlsP->caFile)     : NULL;
-  cnP->tls.insecure    = tlsP->insecure;
-  cnP->tls.clientCert  = (tlsP->clientCert != NULL) ? strdup(tlsP->clientCert) : NULL;
-  cnP->tls.clientKey   = (tlsP->clientKey  != NULL) ? strdup(tlsP->clientKey)  : NULL;
+  cnP->authorization   = (authorization != NULL) ? strdup(authorization) : NULL;
+  bool copied          = (cnP->name != NULL) && (cnP->tag != NULL) && ((authorization == NULL) || (cnP->authorization != NULL)) && (aasTlsCopy(&cnP->tls, tlsP) == true);
 
   pthread_mutex_init(&cnP->mutex, NULL);
   pthread_cond_init(&cnP->writes.cond, NULL);
@@ -1185,7 +1238,7 @@ AasConn* aasBridgeOpen(const char* name, const char* tag, AasTarget* targetP, Aa
 
   int started = 0;
 
-  if ((cnP->name != NULL) && (cnP->tag != NULL))
+  if (copied == true)
   {
     if (pthread_create(&cnP->writerThread, NULL, writerMain, cnP) == 0)
     {
@@ -1324,9 +1377,16 @@ int aasPayloadCheck(AasConn* cnP, const char* endpoint, const char* attribute, c
 
   AasLeaf*    leafP     = leafFind(cnP, endpoint, NULL);
   AasLeafKind kind      = (leafP != NULL) ? leafP->kind : AasLeafReadOnly;
-  char*       valueType = ((leafP != NULL) && (leafP->valueType != NULL)) ? strdup(leafP->valueType) : NULL;
+  bool        typed     = (leafP != NULL) && (leafP->valueType != NULL);
+  char*       valueType = (typed == true) ? strdup(leafP->valueType) : NULL;
 
   pthread_mutex_unlock(&cnP->mutex);
+
+  if ((typed == true) && (valueType == NULL))
+  {
+    snprintf(reasonBuf, reasonBufLen, "out of memory");
+    return BRIDGE_ERR;
+  }
 
   if (kind == AasLeafReadOnly)                        // no leaf (a container's attribute, a Relationship), or not one that is written
   {
@@ -1369,6 +1429,9 @@ int aasPublish(AasConn* cnP, const char* nodeId, const char* json)
   char*       submodelId = ((both == true) && (leafP->submodelId != NULL)) ? strdup(leafP->submodelId) : NULL;
   char*       path       = ((both == true) && (leafP->path != NULL)) ? strdup(leafP->path) : NULL;
   AasTarget*  serverP    = (leafP != NULL) ? leafP->serverP : NULL;
+  bool        copied     = (both == false) || (((leafP->valueType  == NULL) || (valueType  != NULL)) &&
+                                               ((leafP->submodelId == NULL) || (submodelId != NULL)) &&
+                                               ((leafP->path       == NULL) || (path       != NULL)));
 
   pthread_mutex_unlock(&cnP->mutex);
 
@@ -1376,15 +1439,12 @@ int aasPublish(AasConn* cnP, const char* nodeId, const char* json)
 
   if (both == false)
     r = BRIDGE_NOT_FOUND;
-  else if ((kind == AasLeafReadOnly) || (submodelId == NULL) || (path == NULL))
+  else if (copied == false)
+    r = BRIDGE_ERR;
+  else if (kind == AasLeafReadOnly)
   {
     COR_W("%s: a write to '%s' refused - the element is not written back (a File, a Blob, the shell's assetInformation)", cnP->tag, nodeId);
     r = BRIDGE_UNSUPPORTED;
-  }
-  else if (cnP->answered == false)
-  {
-    COR_W("%s: a write to '%s' refused - the server has not answered yet", cnP->tag, nodeId);
-    r = BRIDGE_ERR;
   }
 
   CorAlloc ka;
@@ -1417,7 +1477,7 @@ int aasPublish(AasConn* cnP, const char* nodeId, const char* json)
       jP->echo   = aasValueAsRead(&ka, kind, valueType, valueP);
 
       jP->list    = (kind == AasLeafList);
-      jP->serverP = (serverP != NULL) ? serverP : &cnP->target;
+      jP->serverP = serverP;
 
       if (jP->path != NULL)
         snprintf(jP->path, len, "/submodels/%s/submodel-elements/%s%s", b64, pathEnc, (jP->list == true) ? "" : "/$value");
@@ -1432,9 +1492,13 @@ int aasPublish(AasConn* cnP, const char* nodeId, const char* json)
       r = BRIDGE_ERR;
   }
 
-  if ((r == BRIDGE_OK) && (jP != NULL))
+  if (r == BRIDGE_ERR)
+    COR_E("%s: a write to '%s' refused - out of memory", cnP->tag, nodeId);
+  else if (r == BRIDGE_OK)
   {
     pthread_mutex_lock(&cnP->mutex);
+
+    jP->sequence = ++cnP->sequence;
 
     bool queued = jobAdd(cnP, &cnP->writes, jP);
 
@@ -1493,7 +1557,7 @@ int aasServiceExecute(AasConn* cnP, const char* url, const char* executionId, co
   //
   AasTls      other = { cnP->tls.caFile, cnP->tls.insecure, NULL, NULL };
   const char* why   = aasTargetInit(&jP->target, httpUrl, NULL, &other);
-  bool        own   = (why == NULL) && (strcmp(jP->target.host, cnP->target.host) == 0) && (jP->target.port == cnP->target.port) && (jP->target.tls == cnP->target.tls);
+  bool        own   = (why == NULL) && (strcasecmp(jP->target.host, cnP->target.host) == 0) && (jP->target.port == cnP->target.port) && (jP->target.tls == cnP->target.tls);
 
   if ((own == true) && (cnP->tls.clientCert != NULL))
   {
@@ -1616,10 +1680,11 @@ static CorNode* listRead(AasConn* cnP, CorAlloc* kaP, const char* path, int time
     char  url[2048];
     char* body = NULL;
 
-    if (cursor != NULL)
-      snprintf(url, sizeof(url), "%s?cursor=%s", path, cursor);
-    else
-      snprintf(url, sizeof(url), "%s", path);
+    if (snprintf(url, sizeof(url), "%s%s%s", path, (cursor != NULL) ? "?cursor=" : "", (cursor != NULL) ? cursor : "") >= (int) sizeof(url))
+    {
+      snprintf(errBuf, errBufLen, "GET %s: the cursor of page %d is too long", path, page + 1);
+      return NULL;
+    }
 
     int      status = aasRequest(&cnP->target, "GET", url, NULL, &body, timeoutMs);
     CorNode* rootP  = ((status == 200) && (body != NULL)) ? aasParse(kaP, body) : NULL;
@@ -1667,7 +1732,10 @@ static CorNode* listRead(AasConn* cnP, CorAlloc* kaP, const char* path, int time
     free(enc);
 
     if (cursor == NULL)
-      break;
+    {
+      snprintf(errBuf, errBufLen, "out of memory");
+      return NULL;
+    }
   }
 
   return allP;

@@ -499,6 +499,8 @@ COR_TEST(aListIsWrittenWhole)
           "{\"modelType\":\"SubmodelElementList\",\"value\":[{\"modelType\":\"Property\",\"valueType\":\"xs:string\",\"value\":\"2\"}]}");
   listPut(200, LIST(",\"value\":[" ITEM(",\"value\":\"1\"") "]"), "[]", LIST(",\"value\":[]"));
 
+  listPut(200, LIST(",\"value\":[\"1\"]"), "[2]", NULL);      // an item that is no element: nothing to copy
+  listPut(200, LIST(",\"value\":[7]"), "[2]", NULL);
   listPut(500, "{}", "[2]", NULL);
   listPut(200, "{\"modelType\":\"Property\"}", "[2]", NULL);
   listPut(200, LIST(",\"value\":7"), "[2]", NULL);
@@ -708,6 +710,19 @@ COR_TEST(anInputThatDoesNotFit)
   invoked("{\"speed\":7.77e2,\"mode\":\"a\"}", NULL, "out of memory");
   strdupMock = NULL;
   COR_CHECK(serverAwait("POST", 1, 0) == false);      // nothing was invoked
+  connEnd();
+}
+
+//
+// What a server calls the variables of an Operation may be anything
+//
+COR_TEST(variablesThatAreNoList)
+{
+  operationStart();
+  serverAnswers("GET " ELEMENT("O"), 200, OPERATION(",\"inputVariables\":\"speed\",\"inoutputVariables\":7"));
+  serverAnswers("POST " ELEMENT("O") "/invoke", 200, "{}");
+  invoked("{\"speed\":300}", NULL, "'speed' is no input variable of the operation");
+  invoked("{}", "{}", NULL);
   connEnd();
 }
 

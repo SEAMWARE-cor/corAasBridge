@@ -40,6 +40,17 @@ typedef struct AasTls
 
 // -----------------------------------------------------------------------------
 //
+// aasTlsCopy    - its strings copied; false: no memory for one of them (without its CAs, or its certificate, a server
+//                 would be trusted, or asked, otherwise than configured)
+// aasTlsRelease - the strings aasTlsCopy made
+//
+extern bool aasTlsCopy(AasTls* toP, const AasTls* fromP);
+extern void aasTlsRelease(AasTls* tlsP);
+
+
+
+// -----------------------------------------------------------------------------
+//
 // AasOauth   - a Bridge's OAuth2 client: its token endpoint, its credentials, the token (aasOauth2Init)
 // AasTargets - a Bridge's servers' targets, by base URL, and its configured server (aasTargetsCreate)
 //
@@ -87,9 +98,9 @@ extern AasTargets* aasTargetsCreate(void);
 //
 // aasTargetsHome - the Bridge's configured server: what a target of the same host, port and scheme gets (its
 // Authorization, its OAuth2 token, the plugin's certificate) - any other server's target only tls's CAs and
-// insecure. home is copied, tls's strings too
+// insecure. home is copied, tls's strings too. false: no memory for them
 //
-extern void aasTargetsHome(AasTargets* tsP, const AasTarget* homeP, const AasTls* tlsP);
+extern bool aasTargetsHome(AasTargets* tsP, const AasTarget* homeP, const AasTls* tlsP);
 
 
 
@@ -138,7 +149,7 @@ extern void aasTargetRelease(AasTarget* tP);
 
 // -----------------------------------------------------------------------------
 //
-// aasRequest - one request, path below the base path; the status (0: no answer), the body malloc'd in
+// aasRequest - one request, path below the base path; the status (0: no answer, or not all of it), the body malloc'd in
 // *bodyP (NULL: none). A target with an oauthP: its token's Authorization - no token to be had, status 0
 //
 extern int aasRequest(AasTarget* tP, const char* method, const char* path, const char* body, char** bodyP, int timeoutMs);

@@ -18,7 +18,9 @@
 //
 // HTTP/1.1 to an AAS server - see header.
 //
-#include <errno.h>                                    // errno, EAGAIN, EINTR
+#define _GNU_SOURCE                                   // strcasestr
+#include <ctype.h>                                    // isxdigit
+#include <errno.h>                                    // errno, EINTR, EINPROGRESS
 #include <netdb.h>                                    // getaddrinfo
 #include <pthread.h>                                  // pthread_mutex_*
 #include <stdbool.h>                                  // bool
@@ -132,12 +134,14 @@ const char* aasTargetInit(AasTarget* tP, const char* url, const char* authorizat
 
   if (*rest == ':')
   {
-    tP->port = atoi(&rest[1]);
-    if ((tP->port <= 0) || (tP->port > 65535))
+    char* end  = NULL;
+    long  port = strtol(&rest[1], &end, 10);
+
+    if ((port <= 0) || (port > 65535) || ((*end != 0) && (*end != '/')))
       return "server.url has a port that is no TCP port";
 
-    while ((*rest != 0) && (*rest != '/'))
-      rest++;
+    tP->port = (int) port;
+    rest     = end;
   }
 
   //
@@ -288,7 +292,7 @@ static bool connOpen(AasTarget* tP, Conn* cP, int timeoutMs)
       cP->fd = fd;
     else
     {
-      snprintf(error, sizeof(error), "connect: %s", strerror(errno));
+      snprintf(error, sizeof(error), "connect: %s", (errno == EINPROGRESS) ? "timed out" : strerror(errno));   // SO_SNDTIMEO's
       close(fd);
     }
   }
@@ -303,19 +307,16 @@ static bool connOpen(AasTarget* tP, Conn* cP, int timeoutMs)
 
   cP->ssl = SSL_new((SSL_CTX*) tP->sslCtx);
 
-  if ((cP->ssl == NULL) || (SSL_set_fd(cP->ssl, cP->fd) != 1))
+  if ((cP->ssl == NULL) || (SSL_set_fd(cP->ssl, cP->fd) != 1) ||
+      ((tP->verifyHost == true) && (SSL_set1_host(cP->ssl, tP->host) != 1)))   // the certificate must be issued to the host's name
   {
+    snprintf(error, sizeof(error), "no TLS session could be made");
+    ERR_clear_error();
     connClose(cP);
     return false;
   }
 
   SSL_set_tlsext_host_name(cP->ssl, tP->host);
-
-  if ((tP->verifyHost == true) && (SSL_set1_host(cP->ssl, tP->host) != 1))   // the certificate must be issued to the host's name
-  {
-    connClose(cP);
-    return false;
-  }
 
   if (SSL_connect(cP->ssl) != 1)
   {
@@ -338,38 +339,27 @@ static bool connOpen(AasTarget* tP, Conn* cP, int timeoutMs)
 
 // -----------------------------------------------------------------------------
 //
-// connRead - >0 bytes read, 0 closed, -1 failed, -2 timed out (nothing read)
+// connRead - >0 bytes read, 0 closed, -1 failed - or nothing within the timeout
 //
 static int connRead(Conn* cP, char* buf, int size)
 {
+  int n;
+
   if (cP->ssl == NULL)
   {
-    ssize_t n = recv(cP->fd, buf, size, 0);
+    while (((n = (int) recv(cP->fd, buf, size, 0)) < 0) && (errno == EINTR))
+      ;
 
-    if (n >= 0)
-      return (int) n;
-
-    return ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR)) ? -2 : -1;
+    return n;
   }
 
-  int n = SSL_read(cP->ssl, buf, size);
-
-  if (n > 0)
+  if ((n = SSL_read(cP->ssl, buf, size)) > 0)
     return n;
 
   int e = SSL_get_error(cP->ssl, n);
 
-  if (e == SSL_ERROR_ZERO_RETURN)
-    return 0;
-
-  if ((e == SSL_ERROR_WANT_READ) || ((e == SSL_ERROR_SYSCALL) && ((errno == EAGAIN) || (errno == EWOULDBLOCK) || (errno == EINTR))))
-  {
-    ERR_clear_error();
-    return -2;
-  }
-
   ERR_clear_error();
-  return (n == 0) ? 0 : -1;
+  return (e == SSL_ERROR_ZERO_RETURN) ? 0 : -1;
 }
 
 
@@ -401,9 +391,9 @@ static bool connWrite(Conn* cP, const char* buf, int len)
 
 // -----------------------------------------------------------------------------
 //
-// readerFill - more into the buffer; as connRead. stopP: a timeout is retried until it is set
+// readerFill - more into the buffer; as connRead
 //
-static int readerFill(Reader* rP, volatile bool* stopP)
+static int readerFill(Reader* rP)
 {
   if (rP->pos > 0)
   {
@@ -415,18 +405,12 @@ static int readerFill(Reader* rP, volatile bool* stopP)
   if (rP->len >= (int) sizeof(rP->buf))
     return -1;                                        // a line longer than the buffer
 
-  for (;;)
-  {
-    int n = connRead(rP->connP, &rP->buf[rP->len], sizeof(rP->buf) - rP->len);
+  int n = connRead(rP->connP, &rP->buf[rP->len], sizeof(rP->buf) - rP->len);
 
-    if (n > 0)
-      rP->len += n;
+  if (n > 0)
+    rP->len += n;
 
-    if ((n == -2) && (stopP != NULL) && (*stopP == false))
-      continue;
-
-    return n;
-  }
+  return n;
 }
 
 
@@ -435,7 +419,7 @@ static int readerFill(Reader* rP, volatile bool* stopP)
 //
 // readLine - one line, without its CRLF; its length, or -1 (closed, failed, too long)
 //
-static int readLine(Reader* rP, char* line, int size, volatile bool* stopP)
+static int readLine(Reader* rP, char* line, int size)
 {
   for (;;)
   {
@@ -458,7 +442,7 @@ static int readLine(Reader* rP, char* line, int size, volatile bool* stopP)
       return len;
     }
 
-    if (readerFill(rP, stopP) <= 0)
+    if (readerFill(rP) <= 0)
       return -1;
   }
 }
@@ -469,11 +453,11 @@ static int readLine(Reader* rP, char* line, int size, volatile bool* stopP)
 //
 // readBytes - up to n bytes of what is buffered, reading when nothing is; how many (0: closed, -1 failed)
 //
-static int readBytes(Reader* rP, char* out, int n, volatile bool* stopP)
+static int readBytes(Reader* rP, char* out, int n)
 {
   if (rP->pos == rP->len)
   {
-    int r = readerFill(rP, stopP);
+    int r = readerFill(rP);
 
     if (r <= 0)
       return r;
@@ -495,9 +479,9 @@ static int readBytes(Reader* rP, char* out, int n, volatile bool* stopP)
 //
 typedef struct Body
 {
-  char*  buf;
-  int    len;
-  bool   tooBig;
+  char*        buf;
+  int          len;
+  const char*  why;                                   // not NULL: not all of it is here, and why
 } Body;
 
 
@@ -508,17 +492,14 @@ typedef struct Body
 //
 static void bodyAdd(Body* bP, const char* bytes, int n)
 {
-  if ((bP->tooBig == true) || (bP->len + n > BODY_MAX))
-  {
-    bP->tooBig = true;
+  if (bP->why != NULL)
     return;
-  }
 
-  char* b = realloc(bP->buf, bP->len + n + 1);
+  char* b = (bP->len + n <= BODY_MAX) ? realloc(bP->buf, bP->len + n + 1) : NULL;
 
   if (b == NULL)
   {
-    bP->tooBig = true;
+    bP->why = (bP->len + n <= BODY_MAX) ? "out of memory" : "the response is larger than 16 MiB";
     return;
   }
 
@@ -532,9 +513,111 @@ static void bodyAdd(Body* bP, const char* bytes, int n)
 
 // -----------------------------------------------------------------------------
 //
-// exchange - the request sent and its response read: the status, the body to bP
+// chunkedRead - a chunked body to bP; false: it ended before its last chunk
 //
-static int exchange(AasTarget* tP, const char* method, const char* path, const char* body, const char* contentType, const char* authorization, const char* accept, Body* bP, int timeoutMs, volatile bool* stopP)
+static bool chunkedRead(Reader* rP, Body* bP)
+{
+  char line[4096];
+  char chunk[4096];
+
+  for (;;)
+  {
+    if ((readLine(rP, line, sizeof(line)) < 0) || (isxdigit((unsigned char) line[0]) == 0))
+      return false;
+
+    long size = strtol(line, NULL, 16);
+
+    if (size == 0)
+      return true;
+
+    while (size > 0)
+    {
+      int n = readBytes(rP, chunk, (size < (long) sizeof(chunk)) ? (int) size : (int) sizeof(chunk));
+
+      if (n <= 0)
+        return false;
+
+      bodyAdd(bP, chunk, n);
+      size -= n;
+    }
+
+    if (readLine(rP, line, sizeof(line)) != 0)        // the CRLF after a chunk
+      return false;
+  }
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// plainRead - a body of contentLength bytes, or (-1) all there is until the server closes; false: it ended before
+//
+static bool plainRead(Reader* rP, Body* bP, long contentLength)
+{
+  char chunk[4096];
+  long left = contentLength;
+
+  while (left != 0)
+  {
+    int n = readBytes(rP, chunk, ((left > 0) && (left < (long) sizeof(chunk))) ? (int) left : (int) sizeof(chunk));
+
+    if (n <= 0)
+      return (n == 0) && (left < 0);
+
+    bodyAdd(bP, chunk, n);
+    if (left > 0)
+      left -= n;
+  }
+
+  return true;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// headRead - a response's status line and headers: the status, 0 when there is no such thing (why in error)
+//
+static int headRead(Reader* rP, long* contentLengthP, bool* chunkedP)
+{
+  char line[4096];
+  int  status = 0;
+  int  len;
+
+  *contentLengthP = -1;
+  *chunkedP       = false;
+
+  if ((readLine(rP, line, sizeof(line)) < 0) || (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) || (status < 100))
+  {
+    snprintf(error, sizeof(error), "no HTTP response");
+    return 0;
+  }
+
+  while ((len = readLine(rP, line, sizeof(line))) > 0)
+  {
+    if (strncasecmp(line, "Content-Length:", 15) == 0)
+      *contentLengthP = strtol(&line[15], NULL, 10);
+    else if ((strncasecmp(line, "Transfer-Encoding:", 18) == 0) && (strcasestr(&line[18], "chunked") != NULL))
+      *chunkedP = true;
+  }
+
+  if (len < 0)
+  {
+    snprintf(error, sizeof(error), "the response ended before its end");
+    return 0;
+  }
+
+  return status;
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// exchange - the request sent and its response read: the status, the body to bP. 0: no response, or not all of it
+// (a value cut short is another value)
+//
+static int exchange(AasTarget* tP, const char* method, const char* path, const char* body, const char* contentType, const char* authorization, const char* accept, Body* bP, int timeoutMs)
 {
   Conn conn;
 
@@ -546,6 +629,7 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
   int   bodyLen = (body != NULL) ? (int) strlen(body) : 0;
   char  auth[4096 + 32] = "";
   char  type[256]       = "";
+  char  port[16]        = "";
   char  head[8192];
 
   if ((authorization != NULL) && (authorization[0] != 0))
@@ -554,9 +638,12 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
   if (body != NULL)
     snprintf(type, sizeof(type), "Content-Type: %s\r\n", contentType);
 
+  if (tP->port != ((tP->tls == true) ? 443 : 80))     // in the Host header but when it is the scheme's (RFC 9110, 7.2)
+    snprintf(port, sizeof(port), ":%d", tP->port);
+
   int   headLen = snprintf(head, sizeof(head),
-                           "%s %s%s HTTP/1.1\r\nHost: %s\r\n%sAccept: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
-                           method, tP->basePath, path, tP->host, auth, accept, type, bodyLen);
+                           "%s %s%s HTTP/1.1\r\nHost: %s%s\r\n%sAccept: %s\r\n%sContent-Length: %d\r\nConnection: close\r\n\r\n",
+                           method, tP->basePath, path, tP->host, port, auth, accept, type, bodyLen);
 
   if ((headLen >= (int) sizeof(head)) || (connWrite(&conn, head, headLen) == false) || ((bodyLen > 0) && (connWrite(&conn, body, bodyLen) == false)))
   {
@@ -569,6 +656,7 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
 
   if (rP == NULL)
   {
+    snprintf(error, sizeof(error), "out of memory");
     connClose(&conn);
     return 0;
   }
@@ -577,71 +665,26 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
   rP->len   = 0;
   rP->pos   = 0;
 
-  char line[4096];
-  int  status        = 0;
-  int  contentLength = -1;
-  bool chunked       = false;
+  long contentLength;
+  bool chunked;
+  int  status = headRead(rP, &contentLength, &chunked);
 
-  if ((readLine(rP, line, sizeof(line), stopP) < 0) || (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1))
+  while ((status >= 100) && (status <= 199))          // an interim response: the final one comes after it (RFC 9110, 15.2)
+    status = headRead(rP, &contentLength, &chunked);
+
+  if ((status != 0) && (status != 204) && (status != 304))   // neither of the two has a body
   {
-    snprintf(error, sizeof(error), "no HTTP response");
-    status = 0;
-  }
+    bool whole = (chunked == true) ? chunkedRead(rP, bP) : plainRead(rP, bP, contentLength);
 
-  for (int len; (status != 0) && ((len = readLine(rP, line, sizeof(line), stopP)) > 0); )
-  {
-    if (strncasecmp(line, "Content-Length:", 15) == 0)
-      contentLength = atoi(&line[15]);
-    else if ((strncasecmp(line, "Transfer-Encoding:", 18) == 0) && (strstr(&line[18], "chunked") != NULL))
-      chunked = true;
-  }
-
-  char chunk[4096];
-
-  if ((status != 0) && (chunked == true))
-  {
-    for (;;)
+    if (whole == false)
     {
-      if ((stopP != NULL) && (*stopP == true))
-        break;
-
-      if (readLine(rP, line, sizeof(line), stopP) < 0)
-        break;
-
-      long size = strtol(line, NULL, 16);
-
-      if (size <= 0)
-        break;
-
-      while (size > 0)
-      {
-        int n = readBytes(rP, chunk, (size < (long) sizeof(chunk)) ? (int) size : (int) sizeof(chunk), stopP);
-
-        if (n <= 0)
-          break;
-
-        bodyAdd(bP, chunk, n);
-        size -= n;
-      }
-
-      if ((size > 0) || (readLine(rP, line, sizeof(line), stopP) < 0))
-        break;
+      snprintf(error, sizeof(error), "the response ended before its end");
+      status = 0;
     }
-  }
-  else if (status != 0)
-  {
-    int left = contentLength;
-
-    while ((left != 0) && ((stopP == NULL) || (*stopP == false)))
+    else if (bP->why != NULL)
     {
-      int n = readBytes(rP, chunk, ((left > 0) && (left < (int) sizeof(chunk))) ? left : (int) sizeof(chunk), stopP);
-
-      if (n <= 0)
-        break;
-
-      bodyAdd(bP, chunk, n);
-      if (left > 0)
-        left -= n;
+      snprintf(error, sizeof(error), "%s", bP->why);
+      status = 0;
     }
   }
 
@@ -686,20 +729,49 @@ AasTargets* aasTargetsCreate(void)
 
 // -----------------------------------------------------------------------------
 //
+// aasTlsCopy - toP all NULL before; what was copied when there is no memory for the rest is aasTlsRelease's
+//
+bool aasTlsCopy(AasTls* toP, const AasTls* fromP)
+{
+  toP->insecure   = fromP->insecure;
+  toP->caFile     = (fromP->caFile     != NULL) ? strdup(fromP->caFile)     : NULL;
+  toP->clientCert = (fromP->clientCert != NULL) ? strdup(fromP->clientCert) : NULL;
+  toP->clientKey  = (fromP->clientKey  != NULL) ? strdup(fromP->clientKey)  : NULL;
+
+  return ((fromP->caFile     == NULL) || (toP->caFile     != NULL)) &&
+         ((fromP->clientCert == NULL) || (toP->clientCert != NULL)) &&
+         ((fromP->clientKey  == NULL) || (toP->clientKey  != NULL));
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
+// aasTlsRelease -
+//
+void aasTlsRelease(AasTls* tlsP)
+{
+  if (tlsP->caFile     != NULL) free((char*) tlsP->caFile);
+  if (tlsP->clientCert != NULL) free((char*) tlsP->clientCert);
+  if (tlsP->clientKey  != NULL) free((char*) tlsP->clientKey);
+}
+
+
+
+// -----------------------------------------------------------------------------
+//
 // aasTargetsHome -
 //
-void aasTargetsHome(AasTargets* tsP, const AasTarget* homeP, const AasTls* tlsP)
+bool aasTargetsHome(AasTargets* tsP, const AasTarget* homeP, const AasTls* tlsP)
 {
   pthread_mutex_lock(&tsP->mutex);
 
   tsP->home            = *homeP;
   tsP->home.sslCtx     = NULL;                        // not ours: the host, port, scheme and credentials only
-  tsP->tls.caFile      = (tlsP->caFile     != NULL) ? strdup(tlsP->caFile)     : NULL;
-  tsP->tls.insecure    = tlsP->insecure;
-  tsP->tls.clientCert  = (tlsP->clientCert != NULL) ? strdup(tlsP->clientCert) : NULL;
-  tsP->tls.clientKey   = (tlsP->clientKey  != NULL) ? strdup(tlsP->clientKey)  : NULL;
+  bool ok              = aasTlsCopy(&tsP->tls, tlsP);
 
   pthread_mutex_unlock(&tsP->mutex);
+  return ok;
 }
 
 
@@ -728,7 +800,7 @@ AasTarget* aasTargetOf(AasTargets* tsP, const char* baseUrl, char* whyBuf, int w
     AasTarget   probe;
     AasTls      other = { tsP->tls.caFile, tsP->tls.insecure, NULL, NULL };
     const char* why   = aasTargetInit(&probe, baseUrl, NULL, &other);
-    bool        home  = (why == NULL) && (strcmp(probe.host, tsP->home.host) == 0) && (probe.port == tsP->home.port) && (probe.tls == tsP->home.tls);
+    bool        home  = (why == NULL) && (strcasecmp(probe.host, tsP->home.host) == 0) && (probe.port == tsP->home.port) && (probe.tls == tsP->home.tls);
 
     //
     // The configured server's host: its credentials, and the plugin's certificate
@@ -746,7 +818,7 @@ AasTarget* aasTargetOf(AasTargets* tsP, const char* baseUrl, char* whyBuf, int w
     }
 
     if (why != NULL)
-      snprintf(whyBuf, whyLen, "%s: %s", baseUrl, why);
+      snprintf(whyBuf, whyLen, "%s: %s", baseUrl, (strncmp(why, "server.url ", 11) == 0) ? &why[7] : why);   // not server.url's fault
     else if (tsP->count >= (int) (sizeof(tsP->targetV) / sizeof(tsP->targetV[0])))
     {
       snprintf(whyBuf, whyLen, "%s: more than %d servers", baseUrl, tsP->count);
@@ -790,9 +862,7 @@ void aasTargetsRelease(AasTargets* tsP)
     free(tsP->urlV[ix]);
   }
 
-  if (tsP->tls.caFile     != NULL) free((char*) tsP->tls.caFile);
-  if (tsP->tls.clientCert != NULL) free((char*) tsP->tls.clientCert);
-  if (tsP->tls.clientKey  != NULL) free((char*) tsP->tls.clientKey);
+  aasTlsRelease(&tsP->tls);
 
   pthread_mutex_unlock(&tsP->mutex);
   pthread_mutex_destroy(&tsP->mutex);
@@ -971,9 +1041,12 @@ static bool tokenFetch(AasOauth* oP, int timeoutMs)
   Body* bP = calloc(1, sizeof(Body));
 
   if (bP == NULL)
+  {
+    snprintf(error, sizeof(error), "out of memory");
     return false;
+  }
 
-  int status = exchange(&oP->endpoint, "POST", "", oP->body, "application/x-www-form-urlencoded", oP->basic, "application/json", bP, timeoutMs, NULL);
+  int status = exchange(&oP->endpoint, "POST", "", oP->body, "application/x-www-form-urlencoded", oP->basic, "application/json", bP, timeoutMs);
 
   if (status == 0)
   {
@@ -995,7 +1068,7 @@ static bool tokenFetch(AasOauth* oP, int timeoutMs)
   corAllocBufferInit(&ka, kaBuf, sizeof(kaBuf), 16 * 1024, NULL, "aas oauth2");
   corJsonCreate(&cj, &ka);
 
-  if ((status == 200) && (bP->tooBig == false) && (bP->buf != NULL))
+  if ((status == 200) && (bP->buf != NULL))
     rootP = corJsonParse(&cj, bP->buf);
 
   CorNode* tokenP   = ((rootP != NULL) && (rootP->type == CorObject)) ? corTreeLookup(rootP, "access_token") : NULL;
@@ -1011,14 +1084,16 @@ static bool tokenFetch(AasOauth* oP, int timeoutMs)
     // The token is sent as a bearer token (RFC 6750) - the only token_type the grant gives in practice.
     // Fetched again a fifth of its life (at most 30 s) before it expires; no expires_in: when refused
     //
-    long expires = 0;
+    double seconds = 0;
 
     if ((expiresP != NULL) && (expiresP->type == CorInt))
-      expires = (long) expiresP->value.i;
+      seconds = (double) expiresP->value.i;
     else if ((expiresP != NULL) && (expiresP->type == CorFloat))
-      expires = (long) expiresP->value.f;
+      seconds = expiresP->value.f;
     else if ((expiresP != NULL) && (expiresP->type == CorString))
-      expires = atol(expiresP->value.s);
+      seconds = strtod(expiresP->value.s, NULL);
+
+    long expires = (seconds < 1) ? 0 : (seconds < 1e9) ? (long) seconds : 1000000000;   // 1e9 s: 31 years
 
     snprintf(oP->token, sizeof(oP->token), "Bearer %s", tokenP->value.s);
     oP->until = (expires > 0) ? time(NULL) + expires - ((expires / 5 < 30) ? expires / 5 : 30) : 0;
@@ -1084,7 +1159,7 @@ int aasRequest(AasTarget* tP, const char* method, const char* path, const char* 
 {
   *bodyP = NULL;
 
-  for (int attempt = 0; attempt < 2; attempt++)
+  for (int attempt = 0; ; attempt++)
   {
     char        bearer[4096];                       // as AasOauth.token
     int         generation    = 0;
@@ -1101,9 +1176,12 @@ int aasRequest(AasTarget* tP, const char* method, const char* path, const char* 
     Body* bP = calloc(1, sizeof(Body));
 
     if (bP == NULL)
+    {
+      snprintf(error, sizeof(error), "out of memory");
       return 0;
+    }
 
-    int status = exchange(tP, method, path, body, "application/json", authorization, "application/json", bP, timeoutMs, NULL);
+    int status = exchange(tP, method, path, body, "application/json", authorization, "application/json", bP, timeoutMs);
 
     //
     // 401 with the token: it is no longer taken (revoked, expired early) - a new one, the request once more
@@ -1116,7 +1194,7 @@ int aasRequest(AasTarget* tP, const char* method, const char* path, const char* 
       continue;
     }
 
-    if ((bP->tooBig == false) && (bP->buf != NULL))
+    if (status != 0)
       *bodyP = bP->buf;
     else
       free(bP->buf);
@@ -1124,8 +1202,6 @@ int aasRequest(AasTarget* tP, const char* method, const char* path, const char* 
     free(bP);
     return status;
   }
-
-  return 0;
 }
 
 

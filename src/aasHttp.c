@@ -57,11 +57,38 @@
 
 
 
+//
+// HEAD_LINES_MAX - the most header lines read of an answer, its interim responses' included: a server that never ends
+//                  them would keep the thread for good (each read has a timeout, the answer has none)
+//
+#define HEAD_LINES_MAX  1000
+
+
+
 // -----------------------------------------------------------------------------
 //
 // error - why this thread's last request had no answer
 //
 static __thread char error[512];
+
+
+
+// -----------------------------------------------------------------------------
+//
+// isOneToken - no space, no control character: a URL goes into the request's first line and its Host header as it is. One from
+// outside - an Operation's endpoint, a registry's href - with a line break in it would write headers, or a request, of
+// its own, with the Bridge's credentials
+//
+static bool isOneToken(const char* s)
+{
+  for (; *s != 0; s++)
+  {
+    if (((unsigned char) *s <= ' ') || (*s == 0x7F))
+      return false;
+  }
+
+  return true;
+}
 
 
 
@@ -87,6 +114,7 @@ typedef struct Reader
   char   buf[16 * 1024];
   int    len;
   int    pos;
+  int    heads;                                       // header lines so far, and interim responses
 } Reader;
 
 
@@ -105,6 +133,9 @@ const char* aasTargetInit(AasTarget* tP, const char* url, const char* authorizat
   memset(tP, 0, sizeof(AasTarget));
 
   const char* rest;
+
+  if (isOneToken(url) == false)
+    return "server.url has a space or a control character";
 
   if (strncmp(url, "https://", 8) == 0)
   {
@@ -481,6 +512,7 @@ typedef struct Body
 {
   char*        buf;
   int          len;
+  int          size;                                  // of buf
   const char*  why;                                   // not NULL: not all of it is here, and why
 } Body;
 
@@ -490,23 +522,33 @@ typedef struct Body
 //
 // bodyAdd - bytes of the body
 //
-static void bodyAdd(Body* bP, const char* bytes, int n)
+static bool bodyAdd(Body* bP, const char* bytes, int n)
 {
-  if (bP->why != NULL)
-    return;
-
-  char* b = (bP->len + n <= BODY_MAX) ? realloc(bP->buf, bP->len + n + 1) : NULL;
-
-  if (b == NULL)
+  if (bP->len + n > BODY_MAX)
   {
-    bP->why = (bP->len + n <= BODY_MAX) ? "out of memory" : "the response is larger than 16 MiB";
-    return;
+    bP->why = "the response is larger than 16 MiB";
+    return false;
   }
 
-  memcpy(&b[bP->len], bytes, n);
-  bP->buf          = b;
+  if (bP->len + n >= bP->size)
+  {
+    int   size = (bP->len + n >= 2 * bP->size) ? bP->len + n + 1 : 2 * bP->size;   // doubled: a copy a chunk is too many
+    char* b    = realloc(bP->buf, size);
+
+    if (b == NULL)
+    {
+      bP->why = "out of memory";
+      return false;
+    }
+
+    bP->buf  = b;
+    bP->size = size;
+  }
+
+  memcpy(&bP->buf[bP->len], bytes, n);
   bP->len         += n;
   bP->buf[bP->len] = 0;
+  return true;
 }
 
 
@@ -534,10 +576,9 @@ static bool chunkedRead(Reader* rP, Body* bP)
     {
       int n = readBytes(rP, chunk, (size < (long) sizeof(chunk)) ? (int) size : (int) sizeof(chunk));
 
-      if (n <= 0)
+      if ((n <= 0) || (bodyAdd(bP, chunk, n) == false))   // no more of what is not kept: it may have no end
         return false;
 
-      bodyAdd(bP, chunk, n);
       size -= n;
     }
 
@@ -564,7 +605,9 @@ static bool plainRead(Reader* rP, Body* bP, long contentLength)
     if (n <= 0)
       return (n == 0) && (left < 0);
 
-    bodyAdd(bP, chunk, n);
+    if (bodyAdd(bP, chunk, n) == false)
+      return false;
+
     if (left > 0)
       left -= n;
   }
@@ -587,6 +630,12 @@ static int headRead(Reader* rP, long* contentLengthP, bool* chunkedP)
   *contentLengthP = -1;
   *chunkedP       = false;
 
+  if (rP->heads > HEAD_LINES_MAX)
+  {
+    snprintf(error, sizeof(error), "the response has more than %d header lines", HEAD_LINES_MAX);
+    return 0;
+  }
+
   if ((readLine(rP, line, sizeof(line)) < 0) || (sscanf(line, "HTTP/%*d.%*d %d", &status) != 1) || (status < 100))
   {
     snprintf(error, sizeof(error), "no HTTP response");
@@ -595,6 +644,12 @@ static int headRead(Reader* rP, long* contentLengthP, bool* chunkedP)
 
   while ((len = readLine(rP, line, sizeof(line))) > 0)
   {
+    if (++rP->heads > HEAD_LINES_MAX)
+    {
+      snprintf(error, sizeof(error), "the response has more than %d header lines", HEAD_LINES_MAX);
+      return 0;
+    }
+
     if (strncasecmp(line, "Content-Length:", 15) == 0)
       *contentLengthP = strtol(&line[15], NULL, 10);
     else if ((strncasecmp(line, "Transfer-Encoding:", 18) == 0) && (strcasestr(&line[18], "chunked") != NULL))
@@ -622,6 +677,12 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
   Conn conn;
 
   error[0] = 0;
+
+  if (isOneToken(path) == false)
+  {
+    snprintf(error, sizeof(error), "the URL has a space or a control character");
+    return 0;
+  }
 
   if (connOpen(tP, &conn, timeoutMs) == false)
     return 0;
@@ -664,13 +725,17 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
   rP->connP = &conn;
   rP->len   = 0;
   rP->pos   = 0;
+  rP->heads = 0;
 
   long contentLength;
   bool chunked;
   int  status = headRead(rP, &contentLength, &chunked);
 
   while ((status >= 100) && (status <= 199))          // an interim response: the final one comes after it (RFC 9110, 15.2)
+  {
+    rP->heads++;
     status = headRead(rP, &contentLength, &chunked);
+  }
 
   if ((status != 0) && (status != 204) && (status != 304))   // neither of the two has a body
   {
@@ -678,12 +743,7 @@ static int exchange(AasTarget* tP, const char* method, const char* path, const c
 
     if (whole == false)
     {
-      snprintf(error, sizeof(error), "the response ended before its end");
-      status = 0;
-    }
-    else if (bP->why != NULL)
-    {
-      snprintf(error, sizeof(error), "%s", bP->why);
+      snprintf(error, sizeof(error), "%s", (bP->why != NULL) ? bP->why : "the response ended before its end");
       status = 0;
     }
   }

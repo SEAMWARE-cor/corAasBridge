@@ -183,6 +183,67 @@ COR_TEST(everyKindOfResponse)
 
 
 
+//
+// A server whose answer has no end: it is not read to the end of time
+//
+COR_TEST(anAnswerWithNoEnd)
+{
+  static char endless[2][17 * 1024 * 1024 + 200];
+  static char heads[100 * 1024] = "HTTP/1.1 200 OK\r\n";
+  static char interims[100 * 1024];
+  const char* start[2] = { "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7FFFFFFF\r\n" };
+  AasTarget   target;
+
+  serverStart(false);
+  COR_CHECK(aasTargetInit(&target, serverUrl, NULL, NULL) == NULL);
+
+  for (int ix = 0; ix < 2; ix++)
+  {
+    memset(endless[ix], 'e', 17 * 1024 * 1024);
+    memcpy(endless[ix], start[ix], strlen(start[ix]));
+    strcpy(&endless[ix][17 * 1024 * 1024], HOLD);
+    answered(&target, endless[ix], 0, "the response is larger than 16 MiB");
+  }
+
+  for (int ix = 0; ix < 1100; ix++)
+  {
+    strcpy(&heads[17 + ix * 6], "X: y\r\n");
+    strcpy(&interims[ix * 25], "HTTP/1.1 100 Continue\r\n\r\n");
+  }
+  strcat(heads, HOLD);
+  strcat(interims, HOLD);
+  answered(&target, heads, 0, "the response has more than 1000 header lines");
+  answered(&target, interims, 0, "the response has more than 1000 header lines");
+
+  serverEnd();
+}
+
+
+
+//
+// A URL of somebody else's - an Operation's endpoint, a registry's href - is one URL, not more headers
+//
+COR_TEST(aUrlWithALineBreakInIt)
+{
+  static const char* bad[] = { "http://x/a\r\nX: y", "http://x\r\nX: y/", "http://x/a b", "http://x/a\tb", "http://x/a\x7f" };
+  AasTarget          target;
+  char*              body;
+
+  for (int ix = 0; ix < 5; ix++)
+    COR_CHECK_STR(aasTargetInit(&target, bad[ix], NULL, NULL), "server.url has a space or a control character");
+
+  serverStart(false);
+  COR_CHECK(aasTargetInit(&target, serverUrl, "Bearer x", NULL) == NULL);
+  serverRaw(OK2);
+  COR_CHECK_INT(aasRequest(&target, "GET", "/x HTTP/1.1\r\nHost: y\r\n\r\nDELETE /z", NULL, &body, 1000), 0);
+  COR_CHECK_STR(aasHttpError(), "the URL has a space or a control character");
+  COR_CHECK_STR(serverAsked(), "");
+  free(body);
+  serverEnd();
+}
+
+
+
 static int noSocket(int family, int type, int protocol)
 {
   (void) family;

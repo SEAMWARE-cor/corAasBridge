@@ -641,6 +641,13 @@ static int listWrite(Job* jP, char** answerP)
   //
   CorNode* templateP = ((itemsP != NULL) && (itemsP->value.head != NULL)) ? itemsP->value.head : NULL;
 
+  if ((templateP != NULL) && (templateP->type != CorObject))
+  {
+    *answerP = strdup("the list's first item is no element");
+    corAllocBufferReset(&ka, false);
+    return 502;
+  }
+
   if (templateP == NULL)
   {
     CorNode* vtP = corTreeLookup(elementP, "valueTypeListElement");
@@ -1000,6 +1007,11 @@ static void invoke(AasConn* cnP, Job* jP)
 
   CorNode* inVarsP    = (why[0] == 0) ? corTreeLookup(opP, "inputVariables")    : NULL;
   CorNode* inoutVarsP = (why[0] == 0) ? corTreeLookup(opP, "inoutputVariables") : NULL;
+
+  if ((inVarsP != NULL) && (inVarsP->type != CorArray))         // a server's: not to be walked as if it were
+    inVarsP = NULL;
+  if ((inoutVarsP != NULL) && (inoutVarsP->type != CorArray))
+    inoutVarsP = NULL;
 
   //
   // Each member of the input a variable - but the entity's own id and type, which the broker puts in it
